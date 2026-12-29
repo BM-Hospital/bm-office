@@ -1,0 +1,24 @@
+{
+  "ignorePatterns": ["**/dist/**", "**/.vitepress/cache/**"],
+  "overrides": [
+    {
+      "files": ["packages/*/src/**/*.ts", "packages/editor/src/**/*.tsx"],
+      "rules": {
+        "no-unused-vars": [
+          "warn",
+          {
+            "ignoreRestSiblings": true,
+            "argsIgnorePattern": "^_",
+            "varsIgnorePattern": "^_$"
+          }
+        ],
+        "no-unused-expressions": "off",
+        "no-control-regex": "off",
+        "unicorn/no-new-array": "off",
+        "unicorn/no-useless-spread": "off",
+        "unicorn/prefer-string-starts-ends-with": "off",
+        "unicorn/no-useless-fallback-in-spread": "off"
+      }
+    }
+  ]
+}

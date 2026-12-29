@@ -1,0 +1,36 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "lib": ["ES2022", "DOM", "DOM.Iterable", "WebWorker.ImportScripts"],
+    "strict": true,
+    "noImplicitOverride": true,
+    "skipLibCheck": true,
+    "isolatedModules": true,
+    "types": ["node", "vite/client"],
+    "paths": {
+      "bm-office-core/*": ["./packages/core/src/*.ts"],
+      "bm-office/word": ["./packages/word/index.ts"],
+      "bm-office/excel": ["./packages/excel/index.ts"],
+      "bm-office/powerpoint": ["./packages/powerpoint/index.ts"],
+      "bm-office/word/comments": ["./packages/word/comments.ts"],
+      "bm-office": ["./packages/core/index.ts"],
+      "bm-office/word/text": ["./packages/word/text.ts"],
+      "bm-office/excel/rows": ["./packages/excel/rows.ts"],
+      "bm-office/powerpoint/text": ["./packages/powerpoint/text.ts"],
+      "bm-office/editor": ["./packages/editor/index.ts"],
+      "bm-office/word/rtf": ["./packages/editor/rtf.ts"]
+    },
+    "jsx": "react-jsx"
+  },
+  "include": [
+    "packages/*/*.ts",
+    "tests/**/*.ts",
+    "vite.config.ts",
+    "docs/.vitepress/preview.ts",
+    "docs/preview.test.ts",
+    "packages/*/src/**/*.ts",
+    "packages/editor/src/**/*.tsx"
+  ]
+}

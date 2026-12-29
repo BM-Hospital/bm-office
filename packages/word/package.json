@@ -1,0 +1,9 @@
+{
+  "name": "bm-office-word",
+  "private": true,
+  "type": "module",
+  "sideEffects": false,
+  "dependencies": {
+    "bm-office-core": "workspace:*"
+  }
+}

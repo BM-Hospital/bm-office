@@ -1,0 +1,10 @@
+node_modules/
+.pnpm-store/
+.env
+.env.*
+dist/
+.agent-guard/
+.cache/
+docs/.vitepress/cache/
+*.tgz
+coverage/

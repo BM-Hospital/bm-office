@@ -1,0 +1,77 @@
+/** What the DOCX layout needs from where it runs: the font files, the pictures, and the values of fields. */
+import type { FontBook } from 'bm-office-core/font/book'
+import type { DrawItem } from 'bm-office-core/draw/types'
+import type { Inline } from '../types'
+
+export interface Env {
+  fonts: FontBook
+  /** the body's default font (a CSS list) and size (pt) */
+  font: string
+  size: number
+  /** the decimal symbol of the document (`DocxMeta.decimal`) */
+  decimal?: string
+  /** the spaces of two paragraphs are added up (see `DocxMeta`) */
+  addSpace?: boolean
+  /** a justified line that ends with a line break is not stretched (`DocxMeta.breakShort`) */
+  breakShort?: boolean
+  /** told of text no font file serves (set in Helvetica) */
+  missing(font: string): void
+  warn(text: string): void
+  /** the fill behind the text laid out (a cell's, a text box's, a paragraph's, else the page's): the automatic color goes by it */
+  behind?: string
+  /** the color of text that says none, where a text box's shape gives one */
+  ink?: string
+  /** in a table cell: the width (px) it gives its content */
+  cell?: number
+  /** the color of a tracked change's author (as the view gives it) */
+  authorColor(author: string | undefined): string
+  /**
+   * A picture, a chart, a text box or WordArt measured: its size (px) and how it draws with its top left at (x, y);
+   * null when it draws nothing. A text box's fields show the values `f` of where it is, its text is over `behind` (one that floats is not over its paragraph).
+   */
+  object(x: Extract<Inline, { t: 'img' | 'box' | 'shape' }>, f: FieldValues, behind?: string, room?: number): Promise<{ w: number; h: number; lean?: [number, number]; draw(x: number, y: number, out: DrawItem[]): void } | null>
+}
+
+const envs = new WeakMap<Env, Map<string, Env>>()
+
+/** `env` for what is laid out over `fill` (none: as it is). The same one each time: what is measured is kept by it. */
+export function over(env: Env, fill: string | undefined, ink?: string): Env {
+  if ((!fill || fill === env.behind) && (!ink || ink === env.ink)) return env
+  let byFill = envs.get(env)
+  if (!byFill) envs.set(env, (byFill = new Map()))
+  const key = `${fill ?? ''}\n${ink ?? ''}`
+  let e = byFill.get(key)
+  if (!e) byFill.set(key, (e = { ...env, ...(fill ? { behind: fill } : {}), ...(ink ? { ink } : {}) }))
+  return e
+}
+
+const cells = new WeakMap<Env, Map<number, Env>>()
+
+/** `env` for what is laid out in a cell that gives `width` px. The same one each time, as `over`. */
+export function inCell(env: Env, width: number): Env {
+  let byWidth = cells.get(env)
+  if (!byWidth) cells.set(env, (byWidth = new Map()))
+  let e = byWidth.get(width)
+  if (!e) byWidth.set(width, (e = { ...env, cell: width }))
+  return e
+}
+
+/** the values of the fields where a paragraph is laid out */
+export interface FieldValues {
+  /** PAGE: the page's number, in the format of its section or of the field's switch */
+  page(instr?: string): string
+  /** NUMPAGES */
+  pages(instr?: string): string
+  /** SECTIONPAGES */
+  sectionPages(instr?: string): string
+  /** a field whose result is worked out again (PAGEREF, DATE, TIME): its text, or undefined to keep `cached` */
+  late(instr: string, cached: string): string | undefined
+}
+
+/** field values with nothing known: numbers as 1, results as cached */
+export const NO_FIELDS: FieldValues = {
+  page: () => '1',
+  pages: () => '1',
+  sectionPages: () => '1',
+  late: () => undefined,
+}

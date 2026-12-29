@@ -1,0 +1,129 @@
+/**
+ * What a file is when it is not what its name says (a PDF renamed .docx, a cut-short download, a web page saved as
+ * .xls): the words for the error a user reads, and the formats of text files the engine cannot open.
+ */
+import { dict } from '../utils/dict'
+
+/** said for every encrypted Office file (a compound file holding an encrypted package, a Word / Excel password flag) */
+export const PASSWORD_MESSAGE = 'This file is password-protected (encrypted): open it in Office and save it without a password'
+
+const PASSWORD_ERRORS = dict({
+  /** the file opens with a password, and none was given: ask for it and open again */
+  'password-required': PASSWORD_MESSAGE,
+  /** the password given is not the file's */
+  'wrong-password': 'The password is wrong: it does not open this file',
+})
+export type PasswordErrorCode = keyof typeof PASSWORD_ERRORS
+
+/**
+ * A file that a password opens, but not the one given (or none was). Protection no password opens here (an older .doc,
+ * rights management, another vendor's encryption) is an ordinary error saying PASSWORD_MESSAGE: asked for a password,
+ * the user could type any for ever. The message never has the password in it.
+ */
+export class PasswordError extends Error {
+  constructor(readonly code: PasswordErrorCode) {
+    super(PASSWORD_ERRORS[code])
+    this.name = 'PasswordError'
+  }
+}
+
+/** the password error a code read from a message (of a worker, a thread) names; undefined for any other code */
+export const passwordError = (code: unknown): PasswordError | undefined => (typeof code === 'string' && code in PASSWORD_ERRORS ? new PasswordError(code as PasswordErrorCode) : undefined)
+
+const at = (b: Uint8Array, offset: number, text: string) => [...text].every((ch, i) => b[offset + i] === ch.charCodeAt(0))
+
+/**
+ * A PDF file: its header (`%PDF-`) first, or, when its name or type says PDF, anywhere in the first 1,024 bytes, where
+ * readers look for it (some files carry a few bytes before it). Text that only mentions `%PDF-` is not one.
+ */
+export function isPdf(b: Uint8Array, named = false): boolean {
+  if (at(b, 0, '%PDF-')) return true
+  if (!named) return false
+  const end = Math.min(b.length, 1024) - 5
+  for (let i = 1; i <= end; i++) if (b[i] === 0x25 && at(b, i, '%PDF-')) return true
+  return false
+}
+
+/** a PDF by its name or type, for `isPdf` */
+export const namedPdf = (name: string | undefined, type: string | undefined) => /\.pdf$/i.test(name ?? '') || /^application\/(?:x-)?pdf\b/i.test(type ?? '')
+
+/**
+ * A ZIP file: `PK` and the numbers of an entry, of the end of an empty archive or of a part of a split one. `PK` alone
+ * begins texts too (`PK_ID,Name`).
+ */
+export const isZip = (b: Uint8Array) => b[0] === 0x50 && b[1] === 0x4b && ((b[2] === 3 && b[3] === 4) || (b[2] === 5 && b[3] === 6) || (b[2] === 7 && b[3] === 8))
+
+/** what a binary file is by its first bytes, as "a PDF file"; null when it is not a format known here */
+export function describeBinary(b: Uint8Array): string | null {
+  if (at(b, 0, '%PDF')) return 'a PDF file'
+  if (b[0] === 0x89 && at(b, 1, 'PNG')) return 'a PNG image'
+  if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'a JPEG image'
+  if (at(b, 0, 'GIF8')) return 'a GIF image'
+  if (at(b, 0, 'RIFF') && at(b, 8, 'WEBP')) return 'a WebP image'
+  if (at(b, 0, 'RIFF') && at(b, 8, 'WAVE')) return 'an audio file'
+  if (at(b, 0, 'BM') && b.length > 14 && b[6] === 0 && b[7] === 0) return 'a BMP image'
+  if ((at(b, 0, 'II') && b[2] === 0x2a && b[3] === 0) || (at(b, 0, 'MM') && b[2] === 0 && b[3] === 0x2a)) return 'a TIFF image'
+  if (at(b, 4, 'ftyp')) return 'a video or audio file'
+  if (at(b, 0, 'ID3')) return 'an audio file'
+  if (at(b, 0, 'Rar!')) return 'a RAR archive'
+  if (b[0] === 0x37 && b[1] === 0x7a && b[2] === 0xbc && b[3] === 0xaf) return 'a 7-Zip archive'
+  if (at(b, 0, 'BZh') || (b[0] === 0xfd && at(b, 1, '7zXZ'))) return 'a compressed archive'
+  if (at(b, 0, 'MZ')) return 'a Windows program'
+  if (b[0] === 0x7f && at(b, 1, 'ELF')) return 'a program'
+  if (at(b, 0, 'SQLite format 3')) return 'a SQLite database'
+  return null
+}
+
+/** the text formats of Office files that are not read: [pattern in the file's start, what it is, what to do] */
+const UNREAD_TEXT: [RegExp, string, string][] = [
+  [/<Workbook[\s>][^>]*urn:schemas-microsoft-com:office:spreadsheet|progid="Excel\.Sheet"/i, 'an Excel 2003 XML spreadsheet (SpreadsheetML)', 'open it in Excel and save it as .xlsx'],
+  [/<w:wordDocument[\s>]|progid="Word\.Document"/i, 'a Word 2003 XML document', 'open it in Word and save it as .docx'],
+  [/<pkg:package[\s>]/i, 'a flat OPC (Office XML) file', 'open it in Office and save it as .docx, .xlsx or .pptx'],
+]
+
+/** the error for a text file the engine cannot read as the Office file it is named, or null when it is not one of those */
+export function unreadText(text: string): string | null {
+  const start = text.slice(0, 4096)
+  for (const [re, what, todo] of UNREAD_TEXT) if (re.test(start)) return `This is ${what}, which cannot be opened here: ${todo}`
+  return null
+}
+
+/** what begins as a web page or an XML text does (`b`: the start of the file) */
+const isMarkup = (b: Uint8Array) =>
+  /^(?:\uFEFF|\s)*<(?:!doctype\s+html|html|head|body|\?xml|[a-z][\w:-]*[\s>])/i.test(new TextDecoder().decode(b.subarray(0, 512))) && !/[\x00-\x08]/.test(new TextDecoder('latin1').decode(b.subarray(0, 512)))
+
+const webPage = (named: string) => `This is a web page or an XML text, not ${named}: the address may be wrong, or the server sent an error page instead of the file`
+
+/** formats that are no text, by the extension of a name */
+const NO_TEXT: Record<string, string> = dict({
+  pdf: 'a PDF file',
+  png: 'a PNG image',
+  jpg: 'a JPEG image',
+  jpeg: 'a JPEG image',
+  gif: 'a GIF image',
+  webp: 'a WebP image',
+  bmp: 'a BMP image',
+  tif: 'a TIFF image',
+  tiff: 'a TIFF image',
+  zip: 'a ZIP archive',
+  xlsb: 'an Excel workbook',
+})
+
+/** the message for a web page under the name of a file that is no text (a download that failed, saved as .pdf); null when it is not one */
+export const pageInstead = (ext: string, b: Uint8Array): string | null => (NO_TEXT[ext] && isMarkup(b) ? webPage(NO_TEXT[ext]) : null)
+
+/**
+ * The message for a file that is not a ZIP package, an Office compound file or a text file, though its name says it is
+ * a document: it says what the file is (or that it is empty or cut short) and what to do.
+ */
+export function notOffice(b: Uint8Array, size: number): string {
+  if (!size) return 'The file is empty'
+  // (cut within the four bytes)
+  if (isZip(b) || (b.length < 4 && b[0] === 0x50 && b[1] === 0x4b)) return 'The file is damaged: it is a ZIP archive that ends too soon (an incomplete download or copy?)'
+  const unread = unreadText(new TextDecoder().decode(b))
+  if (unread) return unread
+  if (isMarkup(b)) return webPage('a Word, Excel or PowerPoint document')
+  const what = describeBinary(b)
+  if (what) return `This is ${what}, not a Word, Excel or PowerPoint document: open the file with a program for that format, or, if it should be a document, get the file again`
+  return 'The file is not in a format that can be opened here (Word, Excel, PowerPoint, OpenDocument, RTF, Pages, Keynote, Numbers, Visio, e-mail, CSV, text, Markdown, HTML…): its content does not match its name, or it is damaged'
+}

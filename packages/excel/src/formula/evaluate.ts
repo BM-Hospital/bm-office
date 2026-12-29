@@ -1,0 +1,957 @@
+/** Tree-walking evaluator. Top-level operands use implicit intersection; inside functions ranges are array-evaluated. */
+import { getDate1904, getDayFirst, hasOrder, setDate1904, setDayFirst, writtenOrder, type DayFirst } from './dates'
+import { eachRef, guard, pick, type Ev, type FnDef } from './fn'
+import { FUNCTIONS } from './functions'
+import { cellsOf, type Cells, type Tally } from './kept'
+import { FormulaSyntaxError, parseRefText, stripFnPrefix, tokenize, type Token } from './lexer'
+import { binop } from './ops'
+import { INTERSECT, parseFormula, type Ast } from './parser'
+import { sameSheet, type RefAddr } from './refs'
+import { takesArrays } from './spill'
+import { parseStructured, resolveStructured } from './structured'
+import { references } from './transform'
+import { ERR, EvalSignal, FormulaError, MAX_COL, MAX_ROW, UnsupportedFormula, wholeColumns, type CellProvider, type EvalContext, type Value } from './types'
+import { ArrayV, LambdaV, RangeV, RefsV, toNum, UnionV, type Val } from './values'
+
+/** a name of LET or a parameter of LAMBDA, and what it stands for (undefined: an argument left out) */
+interface Scope {
+  name: string
+  value: Val | undefined
+  parent: Scope | undefined
+}
+
+/** a name of LET / LAMBDA as it is looked up: without regard to case, nor to the prefix a file gives it */
+const local = (name: string) => name.toLowerCase().replace(/^_xlpm\./, '')
+
+/**
+ * Calls of function values and readings of defined names one formula may make in all: past it the result is #NUM!.
+ * (The depth alone does not bound the work: a function that calls itself twice at each level is 2^depth calls.)
+ */
+const MAX_STEPS = 10_000_000
+
+/** function values calling one another, nested: past this many the result is #NUM! (a LAMBDA that calls itself without end) */
+const MAX_CALLS = 192
+
+type Operand = Value | Value[][]
+
+function map1(v: Operand, f: (x: Value) => Value): Val {
+  return Array.isArray(v) ? new ArrayV(v.map((row) => row.map(f))) : f(v)
+}
+
+function map2(a: Operand, b: Operand, f: (x: Value, y: Value) => Value): Val {
+  if (!Array.isArray(a) && !Array.isArray(b)) return f(a, b)
+  const da = Array.isArray(a) ? a : [[a]]
+  const db = Array.isArray(b) ? b : [[b]]
+  const h = Math.max(da.length, db.length)
+  const w = Math.max(da[0].length, db[0].length)
+  const out: Value[][] = []
+  for (let i = 0; i < h; i++) {
+    const row: Value[] = []
+    for (let j = 0; j < w; j++) row.push(f(pick(da, i, j), pick(db, i, j)))
+    out.push(row)
+  }
+  return new ArrayV(out)
+}
+
+export { binop }
+
+export class Evaluator implements Ev {
+  readonly provider: CellProvider
+  readonly sheet: string | undefined
+  readonly r: number
+  readonly c: number
+  private readonly strict: boolean
+  private legacy: boolean
+  /** arguments that take arrays being evaluated (SUMPRODUCT): the older formula language works on arrays there */
+  private arrays = 0
+  /** the formula being evaluated: its last operation is the one that rounds noise to zero */
+  private root: Ast | undefined
+  /** the larger extent of the sheets the whole columns / rows of the formula are on (see `clip`) */
+  private extent: { rows: number; cols: number } | undefined
+  /** the names in reach of what is being evaluated (LET, LAMBDA) */
+  private scope: Scope | undefined
+  private calls = 0
+  private steps = 0
+
+  private readonly ctx: EvalContext
+
+  /** the order that the dates in the text being evaluated say, the formula or the definition of a name in it; undefined when it has none */
+  private own: () => boolean | undefined
+
+  constructor(ctx: EvalContext, root: Ast, own: () => boolean | undefined) {
+    this.root = root
+    this.ctx = ctx
+    this.provider = ctx.provider
+    this.sheet = ctx.sheet
+    this.r = ctx.r
+    this.c = ctx.c
+    this.strict = !!ctx.strict
+    this.legacy = !!ctx.legacy
+    this.own = own
+  }
+
+  intersects(): boolean {
+    return this.legacy && !this.arrays
+  }
+
+  single(v: Val, top: boolean): Operand {
+    // (the older language: one value of a range or of an array alike)
+    if (this.intersects()) return this.scalar(v)
+    return v instanceof RangeV && top ? this.intersect(v) : this.operand(v, false)
+  }
+
+  /**
+   * What the engine does not have or know. `catchable`: known to have no answer anywhere, so it is its error, noted in
+   * `EvalContext.missed`; else the answer may be had elsewhere, which stops a `strict` evaluation.
+   */
+  private unknown(catchable: boolean, error: FormulaError = ERR.NAME): Val {
+    if (!catchable && this.strict) throw new UnsupportedFormula()
+    ;(this.ctx.missed ??= new Set()).add(error.code)
+    return error
+  }
+
+  /** an operand of an operator, a condition: one value of a range in the older language (`intersects`) */
+  value(v: Val, top: boolean): Operand {
+    return this.operand(v, top || this.intersects())
+  }
+
+  evaluate(ast: Ast, top: boolean): Val {
+    switch (ast.type) {
+      case 'num':
+      case 'str':
+      case 'bool':
+        return ast.value
+      case 'err':
+        return new FormulaError(ast.code)
+      case 'missing':
+        return null
+      case 'value':
+        return ast.value
+      case 'name':
+        return this.named(ast.name, ast.sheet, top)
+      case 'invoke':
+        return this.invoke(this.evaluate(ast.fn, false), this.args(ast.args))
+      case 'array':
+        return new ArrayV(ast.rows)
+      case 'ref':
+        return this.ref(ast.ref)
+      case 'range':
+        return this.rangeOp(ast.left, ast.right)
+      case 'union': {
+        const areas: RangeV[] = []
+        for (const it of ast.items) {
+          const v = this.evaluate(it, false)
+          if (v instanceof RangeV) areas.push(v)
+          else if (v instanceof UnionV) areas.push(...v.areas)
+          else return v instanceof FormulaError ? v : ERR.VALUE
+        }
+        return new UnionV(areas)
+      }
+      case 'unary': {
+        const v = this.value(this.evaluate(ast.arg, top), top)
+        if (ast.op === '+') return Array.isArray(v) ? new ArrayV(v) : v
+        return map1(v, (x) => {
+          const n = toNum(x)
+          return n instanceof FormulaError ? n : n === 0 ? 0 : -n
+        })
+      }
+      case 'percent':
+        return map1(this.value(this.evaluate(ast.arg, top), top), (x) => {
+          const n = toNum(x)
+          return n instanceof FormulaError ? n : n / 100
+        })
+      case 'binary': {
+        const l = this.value(this.evaluate(ast.left, top), top)
+        const r = this.value(this.evaluate(ast.right, top), top)
+        const op = ast.op
+        const last = ast === this.root
+        return map2(l, r, (a, b) => binop(op, a, b, last))
+      }
+      case 'call':
+        return this.call(ast.name, ast.args, top)
+    }
+  }
+
+  /** the values of the arguments of a function value (one left out is undefined) */
+  private args(args: Ast[]): (Val | undefined)[] {
+    return args.map((a) => (a.type === 'missing' ? undefined : this.evaluate(a, false)))
+  }
+
+  private bound(name: string): Scope | undefined {
+    const lc = local(name)
+    for (let s = this.scope; s; s = s.parent) if (s.name === lc) return s
+    return undefined
+  }
+
+  /** evaluates outside the names of LET / LAMBDA in reach: a defined name does not see those of the formula using it */
+  private apart<T>(f: () => T): T {
+    const saved = this.scope
+    this.scope = undefined
+    if (++this.calls > MAX_CALLS || ++this.steps > MAX_STEPS) {
+      if (this.calls > MAX_CALLS) this.runaway()
+      this.calls--
+      this.scope = saved
+      throw ERR.NUM
+    }
+    // (Excel works on arrays in a definition, whatever the formula naming it is: see `intersects`)
+    const legacy = this.legacy
+    this.legacy = false
+    try {
+      return f()
+    } finally {
+      this.legacy = legacy
+      this.calls--
+      this.scope = saved
+    }
+  }
+
+  /** evaluates what stands in a text of the order `own`, its dates read in `order` */
+  private reading<T>(own: () => boolean | undefined, order: DayFirst, f: () => T): T {
+    const outer = this.own
+    const before = setDayFirst(order)
+    try {
+      this.own = own
+      return f()
+    } finally {
+      this.own = outer
+      setDayFirst(before)
+    }
+  }
+
+  /** what a name is defined as: a formula of its own, of one value whatever the dates in the formula that uses it */
+  private defined(def: Ast, top: boolean): Val {
+    const own = orderOf(def, this.ctx)
+    return this.reading(own, () => !!own(), () => this.evaluate(def, top))
+  }
+
+  /** a name: of LET / LAMBDA, a structured reference, a defined name, a table, or a function named as a value */
+  private named(name: string, sheet: string | undefined, top: boolean): Val {
+    if (sheet === undefined) {
+      const s = this.bound(name)
+      if (s) return s.value === undefined ? null : s.value
+      if (name.includes('[')) return this.structured(name)
+    }
+    // (a name of another workbook: the file keeps no definition to compute it by here)
+    if (sheet?.startsWith('[')) return this.unknown(false)
+    const def = this.provider.name?.(name, sheet ?? this.sheet, sheet !== undefined, this.r, this.c)
+    if (def) return guard(() => this.apart(() => this.defined(def, top)))
+    if (sheet === undefined) {
+      const tb = this.provider.table?.(name, this.sheet, this.r, this.c)
+      if (tb) return new RangeV(tb.sheet, tb.r0 + tb.headers, tb.c0, Math.max(tb.r0 + tb.headers, tb.r1 - tb.totals), tb.c1)
+      const fn = stripFnPrefix(name)
+      if (Object.hasOwn(FUNCTIONS, fn)) return this.builtin(fn)
+    }
+    // a name the workbook does not have is known to mean nothing; `_xl…` is a function written as a value
+    return this.unknown(/^__?xludf\./i.test(name) || (!/^_xl/i.test(name) && !this.provider.elsewhere?.(name, sheet ?? this.sheet)))
+  }
+
+  private structured(text: string): Val {
+    const ref = parseStructured(text)
+    if (!ref || !this.provider.table) return this.unknown(false)
+    const tb = this.provider.table(ref.table, this.sheet, this.r, this.c)
+    if (!tb) return ref.table === undefined ? ERR.REF : this.unknown(false)
+    const rg = resolveStructured(ref, tb, sameSheet(tb.sheet, this.sheet) ? this.r : -1)
+    if (rg === 'row') return ERR.VALUE
+    if (!rg) return ERR.REF
+    return new RangeV(tb.sheet, rg.r0, rg.c0, rg.r1, rg.c1)
+  }
+
+  /**
+   * INDIRECT: the reference a text is, resolved as one of a formula is. The text is cells (`A1`, `A1:B2`, a 3-D
+   * reference), a name or a table reference, and nothing besides: no parentheses, operators or calls.
+   */
+  reference(text: string, a1: boolean): Val {
+    const cells = a1 ? parseRefText(text) : null
+    if (cells) {
+      if (cells.r0 < 0 || cells.c0 < 0 || cells.r1 > MAX_ROW || cells.c1 > MAX_COL) throw ERR.REF
+      return this.read({ type: 'ref', ref: cells })
+    }
+    let toks: Token[]
+    try {
+      toks = tokenize(text.trim()).filter((t) => t.t !== 'ws')
+    } catch {
+      throw ERR.REF
+    }
+    const t = toks.length === 1 ? toks[0] : undefined
+    const name: Ast | undefined = t?.t === 'name' ? { type: 'name', name: t.v, ...(t.sheet === undefined ? {} : { sheet: t.sheet }) } : undefined
+    if (!name || !this.refers(name, a1, 0)) throw ERR.REF
+    return this.read(name)
+  }
+
+  private read(ast: Ast): Val {
+    const v = this.apart(() => this.evaluate(ast, false))
+    if (!(v instanceof RangeV || v instanceof UnionV)) throw ERR.REF
+    return v
+  }
+
+  /**
+   * Whether a formula is a reference as written: cells, a table or its columns, a name defined as one of these (a
+   * name that computes, `OFFSET(…)`, is not: as in Excel). Cells written A1 are none for R1C1 text (`a1` false).
+   */
+  private refers(a: Ast, a1: boolean, depth: number): boolean {
+    switch (a.type) {
+      case 'ref':
+        return a1
+      case 'range':
+        return this.refers(a.left, a1, depth) && this.refers(a.right, a1, depth)
+      // (several areas: what a name may stand for)
+      case 'union':
+        return depth > 0 && a.items.every((x) => this.refers(x, a1, depth))
+      case 'call':
+        return a.name === INTERSECT && a.args.every((x) => this.refers(x, a1, depth))
+      case 'name': {
+        if (a.sheet !== undefined && !this.hasSheet(a.sheet)) return false
+        if (a.sheet === undefined && a.name.includes('[')) {
+          const ref = parseStructured(a.name)
+          return !!ref && !!this.provider.table?.(ref.table, this.sheet, this.r, this.c)
+        }
+        const def = this.provider.name?.(a.name, a.sheet ?? this.sheet, a.sheet !== undefined, this.r, this.c)
+        // (A1 text in a definition is what it is, however the text naming it is read)
+        if (def) return depth < 8 && this.refers(def, true, depth + 1)
+        return a.sheet === undefined && !!this.provider.table?.(a.name, this.sheet, this.r, this.c)
+      }
+      default:
+        return false
+    }
+  }
+
+  /** a function of the engine as a value (`BYROW(rows, SUM)`) */
+  private builtin(name: string): LambdaV {
+    return new LambdaV((args) => {
+      const def = FUNCTIONS[name]
+      if (args.length < def.min || args.length > def.max) return ERR.VALUE
+      if (def.kind === 'lazy') return def.fn(args.map((v): Ast => (v === undefined ? { type: 'missing' } : { type: 'value', value: v })), this, false)
+      return def.fn(args.map((v) => (v === undefined ? null : v)), this, false)
+    }, FUNCTIONS[name].min, FUNCTIONS[name].max)
+  }
+
+  /**
+   * The calls went as deep as they may: a function that calls itself without end. What is left of the evaluation
+   * gets few calls more (every level of it may be calling itself again and again: 2^depth calls).
+   */
+  private runaway() {
+    this.steps = Math.max(this.steps, MAX_STEPS - 10_000)
+  }
+
+  invoke(f: Val, args: (Val | undefined)[]): Val {
+    if (!(f instanceof LambdaV)) return f instanceof FormulaError ? f : ERR.VALUE
+    if (this.calls >= MAX_CALLS) {
+      this.runaway()
+      return ERR.NUM
+    }
+    if (++this.steps > MAX_STEPS) return ERR.NUM
+    this.calls++
+    try {
+      return f.fn(args)
+    } catch (e) {
+      if (e instanceof FormulaError) return e
+      // (the stack of the machine ran out before the count did)
+      if (e instanceof RangeError) return ERR.NUM
+      throw e
+    } finally {
+      this.calls--
+    }
+  }
+
+  letIn(a: Ast[], top: boolean): Val {
+    if (a.length % 2 === 0) return ERR.VALUE
+    const saved = this.scope
+    try {
+      for (let i = 0; i + 1 < a.length; i += 2) {
+        const n = a[i]
+        if (n.type !== 'name' || n.sheet !== undefined || n.name.includes('[')) return ERR.VALUE
+        // (each value sees the names before it)
+        const value = this.evaluate(a[i + 1], false)
+        this.scope = { name: local(n.name), value, parent: this.scope }
+      }
+      return this.evaluate(a[a.length - 1], top)
+    } finally {
+      this.scope = saved
+    }
+  }
+
+  lambda(a: Ast[]): Val {
+    const params: { name: string; optional: boolean }[] = []
+    for (let i = 0; i < a.length - 1; i++) {
+      const n = a[i]
+      if (n.type !== 'name' || n.sheet !== undefined) return ERR.VALUE
+      // [name]: a parameter the call may leave out
+      const m = /^\[([^[\]]+)\]$/.exec(n.name)
+      if (!m && n.name.includes('[')) return ERR.VALUE
+      params.push({ name: local((m ? m[1] : n.name).trim()), optional: !!m })
+    }
+    const body = a[a.length - 1]
+    const closure = this.scope
+    const own = this.own
+    const need = params.filter((p) => !p.optional).length
+    return new LambdaV((args) => {
+      if (args.length > params.length || args.length < need) return ERR.VALUE
+      let scope = closure
+      for (let i = 0; i < params.length; i++) scope = { name: params[i].name, value: args[i], parent: scope }
+      const saved = this.scope
+      const legacy = this.legacy
+      this.scope = scope
+      // (LAMBDA is of the newer language alone: its body works on arrays)
+      this.legacy = false
+      try {
+        // (written in a text without dates, it reads those it is given as the formula that calls it does)
+        return this.reading(own, own() ?? getDayFirst(), () => this.evaluate(body, false))
+      } finally {
+        this.scope = saved
+        this.legacy = legacy
+      }
+    }, need, params.length)
+  }
+
+  omitted(arg: Ast): Val {
+    if (arg.type !== 'name' || arg.sheet !== undefined) return ERR.VALUE
+    const s = this.bound(arg.name)
+    return s ? s.value === undefined : false
+  }
+
+  /** the sheets of a 3-D reference `First:Last`, in the order of the workbook */
+  private span(sheets: string): string[] | undefined {
+    const at = sheets.indexOf(':')
+    const names = this.provider.sheetNames?.()
+    if (at < 0 || !names) return undefined
+    const find = (n: string) => names.findIndex((x) => x.toLowerCase() === n.toLowerCase())
+    const a = find(sheets.slice(0, at))
+    const b = find(sheets.slice(at + 1))
+    if (a < 0 || b < 0) return undefined
+    return names.slice(Math.min(a, b), Math.max(a, b) + 1)
+  }
+
+  private ref(a: RefAddr): Val {
+    // another workbook (`[1]Sheet1`): as far as its values are known
+    if (a.sheet?.startsWith('[')) return this.provider.external?.(a.sheet, a.r0, a.c0, a.r1, a.c1) ? new RangeV(a.sheet, a.r0, a.c0, a.r1, a.c1) : this.unknown(true, ERR.REF)
+    if (a.sheet !== undefined && !this.hasSheet(a.sheet)) {
+      const span = this.span(a.sheet)
+      if (!span) return ERR.REF
+      return new UnionV(span.map((s) => new RangeV(s, a.r0, a.c0, a.r1, a.c1)))
+    }
+    // past Excel's last row only a sheet read from a large text file has such rows: no row there, no cell (a name, as in Excel)
+    if (a.r1 > MAX_ROW && a.r1 >= (this.provider.bounds?.(a.sheet ?? this.sheet).rows ?? 0)) return ERR.NAME
+    return new RangeV(a.sheet ?? this.sheet, a.r0, a.c0, a.r1, a.c1)
+  }
+
+  private rangeOp(left: Ast, right: Ast): Val {
+    const l = this.evaluate(left, false)
+    if (l instanceof FormulaError) return l
+    const r = this.evaluate(right, false)
+    if (r instanceof FormulaError) return r
+    if (!(l instanceof RangeV) || !(r instanceof RangeV) || !sameSheet(l.sheet, r.sheet)) return ERR.VALUE
+    return new RangeV(l.sheet, Math.min(l.r0, r.r0), Math.min(l.c0, r.c0), Math.max(l.r1, r.r1), Math.max(l.c1, r.c1))
+  }
+
+  private call(name: string, args: Ast[], top: boolean): Val {
+    // a name of LET / LAMBDA called as a function comes before a function of that name
+    if (this.scope) {
+      const s = this.bound(name)
+      if (s) return this.invoke(s.value === undefined ? null : s.value, this.args(args))
+    }
+    if (!Object.hasOwn(FUNCTIONS, name)) {
+      // a defined name that is a LAMBDA
+      const def = this.provider.name?.(name, this.sheet, false, this.r, this.c)
+      if (def) {
+        const f = guard(() => this.apart(() => this.defined(def, false)))
+        if (f instanceof LambdaV) return this.invoke(f, this.args(args))
+      }
+      // only what a file writes as a function of no program (`_xludf.`, Google's `__xludf.`) is known to have no answer
+      return this.unknown(name.startsWith('__XLUDF.') || !!this.ctx.written?.toUpperCase().includes(`_XLUDF.${name}(`))
+    }
+    const def = FUNCTIONS[name]
+    if (args.length < def.min || args.length > def.max) return ERR.VALUE
+    if (def.kind === 'lazy') {
+      // (IF and the like do not hand down the work on arrays of what they are in: see `spills`)
+      const arrays = this.arrays
+      this.arrays = 0
+      try {
+        return guard(() => def.fn(args, this, top))
+      } finally {
+        this.arrays = arrays
+      }
+    }
+    let refs = false
+    const vals = args.map((a, i) => {
+      const arrays = takesArrays(name, i, args) ? 1 : 0
+      this.arrays += arrays
+      try {
+        const v = this.evaluate(a, def.scalarArgs && top)
+        if (v instanceof RefsV) refs = true
+        return v
+      } finally {
+        this.arrays -= arrays
+      }
+    })
+    const out = guard(() => (refs ? eachRef(def.fn, vals, this, top) : def.fn(vals, this, top)))
+    if (this.provider.ask && !def.scalarArgs && !LOOKS.has(name) && failed(out)) this.askRest(name, def, vals, top)
+    return out
+  }
+
+  hasSheet(name: string): boolean {
+    return this.provider.hasSheet ? this.provider.hasSheet(name) : true
+  }
+
+  now(): Date {
+    return this.provider.now?.() ?? new Date()
+  }
+
+  cell(sheet: string | undefined, r: number, c: number): Value {
+    const v = this.provider.value(sheet, r, c)
+    return v === undefined ? null : v
+  }
+
+  /**
+   * The rows and columns of the longest sheet among those the formula has whole columns / rows of: `A:A` and `B:B` of
+   * two sheets must have the same size (SUMPRODUCT(Data!C:C,T!A:A)), as they do in Excel, without reading the blank
+   * rows of a million.
+   */
+  private wholeExtent(): { rows: number; cols: number } {
+    if (this.extent) return this.extent
+    let rows = 0
+    let cols = 0
+    if (this.root && this.provider.bounds) {
+      const seen = new Set<string>()
+      for (const ref of references(this.root)) {
+        if (!('r0' in ref) || (ref.r1 < MAX_ROW && ref.c1 < MAX_COL)) continue
+        const key = (ref.sheet ?? this.sheet ?? '').toLowerCase()
+        if (seen.has(key)) continue
+        seen.add(key)
+        const b = this.provider.bounds(ref.sheet ?? this.sheet)
+        rows = Math.max(rows, b.rows)
+        cols = Math.max(cols, b.cols)
+      }
+    }
+    return (this.extent = { rows, cols })
+  }
+
+  /** Clip whole-row/whole-column style ranges to the provider's used extent. */
+  private clip(rg: RangeV): { r1: number; c1: number } {
+    let { r1, c1 } = rg
+    if ((r1 >= MAX_ROW || c1 === MAX_COL) && this.provider.bounds) {
+      const b = this.provider.bounds(rg.sheet)
+      const ext = this.wholeExtent()
+      // A whole column is all the rows the sheet has: more than Excel's when it was read from a large text file. A range
+      // that only ends that far down ends where it says, or with the sheet.
+      if (r1 >= MAX_ROW) {
+        const last = Math.max(b.rows, ext.rows) - 1
+        r1 = Math.max(rg.r0, wholeColumns(rg) ? last : Math.min(r1, last))
+      }
+      if (c1 === MAX_COL) c1 = Math.max(rg.c0, Math.min(c1, Math.max(b.cols, ext.cols) - 1))
+    }
+    return { r1, c1 }
+  }
+
+  /**
+   * A function that stopped at an error has asked for the values of its other ranges all the same: an error ends its
+   * arithmetic, not the asking, or who reads whom would follow from where an error is. (Not of an argument it takes
+   * one cell of: by the formula's own row or column, or, XLOOKUP's results, by what it finds.)
+   */
+  private askRest(name: string, def: Extract<FnDef, { kind: 'eager' }>, vals: Val[], top: boolean) {
+    vals.forEach((v, i) => {
+      if ((name === 'XLOOKUP' && i === 2) || ((top || this.intersects()) && def.single?.(i, vals.length))) return
+      const ranges = v instanceof UnionV ? v.areas : v instanceof RangeV ? [v] : v instanceof RefsV ? v.data.flat().filter((x) => x instanceof RangeV) : []
+      for (const rg of ranges) {
+        const { r1, c1 } = this.clip(rg)
+        this.provider.ask!(rg.sheet, rg.r0, rg.c0, r1, c1)
+      }
+    })
+  }
+
+  forEach(rg: RangeV, cb: (v: Value, i: number, j: number) => void): void {
+    const { r1, c1 } = this.clip(rg)
+    const p = this.provider
+    const kept = p.block?.(rg.sheet, rg.r0, rg.c0, r1, c1)
+    if (kept) {
+      for (let i = 0; i < kept.length; i++) for (let j = 0, row = kept[i]; j < row.length; j++) cb(row[j], i, j)
+      return
+    }
+    if (p.read) return p.read(rg.sheet, rg.r0, rg.c0, r1, c1, cb)
+    for (let r = rg.r0; r <= r1; r++) for (let c = rg.c0; c <= c1; c++) cb(this.cell(rg.sheet, r, c), r - rg.r0, c - rg.c0)
+  }
+
+  tally(rg: RangeV, each: (v: Value) => void): Tally | undefined {
+    const run = this.running(rg)
+    if (run) return run.cells.tally(run.h)
+    return this.shared(rg, each)?.tally(this.clip(rg).r1 - rg.r0 + 1)
+  }
+
+  shared(rg: RangeV, each: (v: Value) => void): Cells | undefined {
+    const { r1, c1 } = this.clip(rg)
+    const p = this.provider
+    const kept = p.block?.(rg.sheet, rg.r0, rg.c0, r1, c1)
+    if (kept) {
+      const cells = cellsOf(kept)
+      if (cells) return cells
+      // (read, but not to be kept: something was stored in it on the way)
+      for (const row of kept) row.forEach(each)
+    } else if (p.read) p.read(rg.sheet, rg.r0, rg.c0, r1, c1, each)
+    else for (let r = rg.r0; r <= r1; r++) for (let c = rg.c0; c <= c1; c++) each(this.cell(rg.sheet, r, c))
+    return undefined
+  }
+
+  running(rg: RangeV): { cells: Cells; n: number; h: number } | undefined {
+    const { r1, c1 } = this.clip(rg)
+    const cells = this.provider.running?.(rg.sheet, rg.r0, rg.c0, r1, c1)
+    const h = r1 - rg.r0 + 1
+    return cells && { cells, h, n: h * (c1 - rg.c0 + 1) }
+  }
+
+  /** The values of a range / array / scalar as rows. Those of a range may be shared (see `CellProvider.block`): read, never changed. */
+  toArray(v: Val): Value[][] {
+    if (v instanceof RangeV) {
+      const { r1, c1 } = this.clip(v)
+      const p = this.provider
+      // (a table is taken whole however wide it is; the cells visited one by one are kept only of a few columns)
+      const kept = p.block?.(v.sheet, v.r0, v.c0, r1, c1, true)
+      if (kept) return kept
+      const out: Value[][] = []
+      if (p.read) {
+        const last = c1 - v.c0
+        let row: Value[] = []
+        p.read(v.sheet, v.r0, v.c0, r1, c1, (x, _i, j) => {
+          row.push(x)
+          if (j === last) {
+            out.push(row)
+            row = []
+          }
+        })
+        return out
+      }
+      for (let r = v.r0; r <= r1; r++) {
+        const row: Value[] = []
+        for (let c = v.c0; c <= c1; c++) row.push(this.cell(v.sheet, r, c))
+        out.push(row)
+      }
+      return out
+    }
+    if (v instanceof ArrayV) return v.data
+    if (v instanceof UnionV || v instanceof RefsV) throw ERR.VALUE
+    if (v instanceof LambdaV) throw ERR.CALC
+    return [[v]]
+  }
+
+  /** Implicit intersection of a range with the formula cell's row/column. */
+  intersect(rg: RangeV): Value {
+    if (rg.h === 1 && rg.w === 1) return this.cell(rg.sheet, rg.r0, rg.c0)
+    if (rg.w === 1 && this.r >= rg.r0 && this.r <= rg.r1) return this.cell(rg.sheet, this.r, rg.c0)
+    if (rg.h === 1 && this.c >= rg.c0 && this.c <= rg.c1) return this.cell(rg.sheet, rg.r0, this.c)
+    return ERR.VALUE
+  }
+
+  scalar(v: Val): Value {
+    if (v instanceof RangeV) return this.intersect(v)
+    if (v instanceof ArrayV) return v.data[0][0]
+    if (v instanceof UnionV || v instanceof RefsV) return ERR.VALUE
+    if (v instanceof LambdaV) return ERR.CALC
+    return v
+  }
+
+  operand(v: Val, top: boolean): Operand {
+    if (v instanceof RangeV) {
+      if (v.h === 1 && v.w === 1) return this.cell(v.sheet, v.r0, v.c0)
+      return top ? this.intersect(v) : this.toArray(v)
+    }
+    if (v instanceof ArrayV) return v.h === 1 && v.w === 1 ? v.data[0][0] : v.data
+    if (v instanceof UnionV || v instanceof RefsV) return ERR.VALUE
+    if (v instanceof LambdaV) return ERR.CALC
+    return v
+  }
+}
+
+/** the functions that only look at where a reference is, or pick cells of it */
+const LOOKS = new Set(['ANCHORARRAY', 'AREAS', 'CELL', 'COLUMN', 'COLUMNS', 'FORMULATEXT', 'GETPIVOTDATA', 'INDEX', 'ISFORMULA', 'ISREF', 'OFFSET', 'ROW', 'ROWS', 'SHEET', 'SHEETS'])
+
+function failed(v: Val): boolean {
+  return v instanceof FormulaError || (v instanceof ArrayV && v.data.some((row) => row.some((x) => x instanceof FormulaError)))
+}
+
+/** a value as a cell holds it: an empty one is 0, a number that is not one is #NUM! */
+function settle(x: Value): Value {
+  if (x === null) return 0
+  if (typeof x === 'number') return Number.isFinite(x) ? x + 0 : ERR.NUM
+  return x
+}
+
+/** functions that give a text of the texts they are given, or one of their arguments: what comes of it says whether it is read as a date */
+const HANDS_ON = new Set(
+  ('IF IFS IFERROR IFNA SWITCH CHOOSE LAMBDA INDEX FILTER HSTACK VSTACK SINGLE UPLUS HYPERLINK T CONCATENATE CONCAT TEXTJOIN JOIN LEFT LEFTB RIGHT RIGHTB MID MIDB UPPER LOWER PROPER TRIM CLEAN SUBSTITUTE ' +
+    'REPLACE REPLACEB REPT ASC DBCS JIS PHONETIC TEXTBEFORE TEXTAFTER TEXTSPLIT REGEXREPLACE REGEXEXTRACT VALUETOTEXT TO_TEXT').split(' '),
+)
+/** functions that look at a text, or for it, as the text it is */
+const LOOKS_AT = new Set(
+  ('LEN LENB FIND FINDB SEARCH SEARCHB EXACT CODE UNICODE NUMBERVALUE ENCODEURL REGEXTEST REGEXMATCH MATCH XMATCH LOOKUP VLOOKUP HLOOKUP XLOOKUP GETPIVOTDATA INDIRECT COUNTA COUNTUNIQUE N TYPE ISBLANK ISTEXT ISNONTEXT ISNUMBER ISLOGICAL ' +
+    'EQ NE GT GTE LT LTE').split(' '),
+)
+/** the arguments a lookup gives back, or takes what it gives back of */
+const FOUND: Record<string, number[]> = { LOOKUP: [1, 2], VLOOKUP: [1], HLOOKUP: [1], XLOOKUP: [2, 3] }
+
+/** what the texts written in a formula say of the order of day and month */
+interface Written {
+  /** one is a date with the day first only */
+  day: boolean
+  /** one with the month first only */
+  month: boolean
+  /** the order matters to one */
+  date: boolean
+  /** the order matters to one that is read as a date */
+  open: boolean
+  /** or to one that is what the formula gives: read, or not, where the formula is used (that of a defined name) */
+  given: boolean
+  /** the names in it that LET and LAMBDA do not bind there: they may be defined ones. `read`: as that of a text (see `ownTexts`) */
+  names: { name: string; sheet?: string; read: boolean | undefined }[]
+}
+
+/** of each formula, by whether days are counted from 1904: what is a date is not the same then */
+const written = [new WeakMap<Ast, Written>(), new WeakMap<Ast, Written>()]
+
+/** a text counts as open only where it is read as a date: an operand of arithmetic, an argument of a function but those above, not a part number compared, joined or looked up */
+function ownTexts(ast: Ast): Written {
+  const known = written[getDate1904() ? 1 : 0]
+  const had = known.get(ast)
+  if (had) return had
+  const w: Written = { day: false, month: false, date: false, open: false, given: false, names: [] }
+  // (`read`: what becomes of it there. Undefined: what becomes of what the formula gives)
+  const text = (t: string, read: boolean | undefined) => {
+    const order = writtenOrder(t)
+    if (order) w[order] = true
+    if (!hasOrder(t)) return
+    w.date = true
+    if (read !== false) w[read ? 'open' : 'given'] = true
+  }
+  const walk = (a: Ast, read: boolean | undefined, bound: string[]): void => {
+    switch (a.type) {
+      case 'str':
+        return text(a.value, read)
+      case 'array':
+        for (const row of a.rows) for (const v of row) if (typeof v === 'string') text(v, read)
+        return
+      case 'name':
+        if (a.sheet !== undefined || !bound.includes(local(a.name))) w.names.push({ name: a.name, sheet: a.sheet, read })
+        return
+      case 'unary':
+        return walk(a.arg, a.op === '+' ? read : true, bound)
+      case 'percent':
+        return walk(a.arg, true, bound)
+      case 'binary': {
+        const of = a.op === '&' ? read : '+-*/^'.includes(a.op)
+        walk(a.left, of, bound)
+        return walk(a.right, of, bound)
+      }
+      case 'range':
+        walk(a.left, read, bound)
+        return walk(a.right, read, bound)
+      case 'union':
+        for (const x of a.items) walk(x, read, bound)
+        return
+      case 'invoke':
+        walk(a.fn, read, bound)
+        for (const x of a.args) walk(x, true, bound)
+        return
+      case 'call': {
+        if (!Object.hasOwn(FUNCTIONS, a.name) && !bound.includes(local(a.name))) w.names.push({ name: a.name, read })
+        const binds = a.name === 'LET' ? 2 : a.name === 'LAMBDA' ? 1 : 0
+        let name = ''
+        a.args.forEach((x, i) => {
+          const last = i === a.args.length - 1
+          if (binds && !last && i % binds === 0) name = x.type === 'name' ? local(x.name.replace(/^\[|\]$/g, '').trim()) : ''
+          // (what LET names is taken for read: where the name goes is not followed)
+          else walk(x, HANDS_ON.has(a.name) || FOUND[a.name]?.includes(i) || (binds && last) ? read : !LOOKS_AT.has(a.name), bound)
+          // (the value of a name of LET sees those before it, not itself)
+          if (binds && !last && i % binds === binds - 1) bound = [...bound, name]
+        })
+      }
+    }
+  }
+  walk(ast, undefined, [])
+  known.set(ast, w)
+  return w
+}
+
+/**
+ * `ast`'s own texts, and what the names in it add: one that is only a text is one of its own (`">="&From`), and one that
+ * computes may give a text that nothing in it says the order of. `seen`: what the definitions met on the way say.
+ */
+function writtenIn(ast: Ast, ctx: EvalContext, seen = new Map<Ast, Written>()): Written {
+  const own = ownTexts(ast)
+  if (!own.names.length || !ctx.provider.name) return own
+  const all = { ...own }
+  seen.set(ast, all)
+  for (const n of own.names) {
+    // (as it is defined, not moved to the cell: the same object each time)
+    const def = n.sheet?.startsWith('[') ? undefined : ctx.provider.name(n.name, n.sheet ?? ctx.sheet, n.sheet !== undefined)
+    if (!def) continue
+    const its = seen.get(def) ?? writtenIn(def, ctx, seen)
+    if (def.type === 'str' || def.type === 'array' || def.type === 'name') {
+      all.day ||= its.day
+      all.month ||= its.month
+      all.date ||= its.date
+    }
+    if (its.given && !its.day && !its.month && n.read !== false) all[n.read ? 'open' : 'given'] = true
+  }
+  return all
+}
+
+/**
+ * Whether the dates a formula reads in texts have the day first: one written in it can only be read so (`25/12/2026`),
+ * and none only with the month first. All its texts are then read alike: of `>=01/12/2026` and `<=31/12/2026` the
+ * second says what the first means. Where nothing written says (`>=01/12/2026` alone), the workbook does
+ * (`CellProvider.dayFirst`). It never goes by who looks at it: every copy of a shared workbook computes for itself, and all
+ * have to come to the same value. Undefined when no text in it is such a date.
+ */
+function dayFirst(ast: Ast, ctx: EvalContext): boolean | undefined {
+  const w = writtenIn(ast, ctx)
+  if (w.day || w.month) return !w.month
+  return w.open ? !!ctx.provider.dayFirst : w.date ? false : undefined
+}
+
+/** a text that may be a date with two numbers before its year, in the text of a formula: most have none and are not parsed */
+const MAY_BE_OPEN = /["\s<>=]\d{1,2}[-/]\d{1,2}[-/](?:\d{4}|\d{2})["\s]/
+
+/**
+ * Whether the workbook says in which order dates in the texts of `formula` are read: they are not the same day in both, and
+ * nothing in it says. `from1904`: how the workbook counts days. `named`: it is that of a defined name, whose result may be
+ * read as a date.
+ */
+export function dateOrderOpen(formula: string, from1904: boolean, named = false): boolean {
+  if (!MAY_BE_OPEN.test(formula)) return false
+  const system = getDate1904()
+  setDate1904(from1904)
+  try {
+    // (without a sheet's or a column's name in it, what is between the quotes are its texts: often enough to say no)
+    if (!/['[]/.test(formula)) {
+      const texts = (formula.match(/"(?:[^"]|"")*"/g) ?? []).map((t) => t.slice(1, -1))
+      if (!texts.some(hasOrder) || texts.some(writtenOrder)) return false
+    }
+    const w = ownTexts(parseFormula(formula))
+    return !w.day && !w.month && (w.open || (named && w.given))
+  } catch {
+    return false
+  } finally {
+    setDate1904(system)
+  }
+}
+
+/** `dayFirst` of a text, worked out when first asked for */
+function orderOf(ast: Ast, ctx: EvalContext): () => boolean | undefined {
+  let known = false
+  let order: boolean | undefined
+  return () => {
+    if (!known) {
+      order = dayFirst(ast, ctx)
+      known = true
+    }
+    return order
+  }
+}
+
+/** what the dates are read by outside the formula, to be put back when it is done */
+function datesBefore(): () => void {
+  const system = getDate1904()
+  const order = setDayFirst(false)
+  return () => {
+    setDate1904(system)
+    setDayFirst(order)
+  }
+}
+
+/** an evaluator of `ast`; from here on dates are read in the date system of the workbook and the order of the formula */
+function reader(ast: Ast, ctx: EvalContext): Evaluator {
+  const own = orderOf(ast, ctx)
+  setDate1904(!!ctx.provider.date1904)
+  setDayFirst(() => !!own())
+  return new Evaluator(ctx, ast, own)
+}
+
+/**
+ * Evaluate a parsed formula for the cell at ctx.{sheet,r,c}. Errors come back as FormulaError; it throws nothing but
+ * an `EvalSignal` (one the provider throws, or `UnsupportedFormula` when `ctx.strict`).
+ */
+export function evaluate(ast: Ast, ctx: EvalContext): Value {
+  let leave: (() => void) | undefined
+  try {
+    leave = datesBefore()
+    const ev = reader(ast, ctx)
+    const v = ev.evaluate(ast, true)
+    return settle(v instanceof RangeV ? ev.intersect(v) : v instanceof ArrayV ? v.data[0][0] : ev.scalar(v))
+  } catch (e) {
+    if (e instanceof EvalSignal) throw e
+    return e instanceof FormulaError ? e : ERR.VALUE
+  } finally {
+    leave?.()
+  }
+}
+
+/**
+ * Evaluate an array formula (entered over `h` × `w` cells): no implicit intersection at the top, and a value for
+ * each cell. A result of one row / column / value repeats over the cells; cells past a larger one are #N/A.
+ */
+export function evaluateArray(ast: Ast, ctx: EvalContext, h: number, w: number): Value[][] {
+  let leave: (() => void) | undefined
+  const fill = (f: (i: number, j: number) => Value) => Array.from({ length: h }, (_, i) => Array.from({ length: w }, (_, j) => f(i, j)))
+  try {
+    leave = datesBefore()
+    const ev = reader(ast, ctx)
+    const v = ev.evaluate(ast, false)
+    const data = v instanceof UnionV || v instanceof RefsV ? [[ERR.VALUE as Value]] : ev.toArray(v)
+    return fill((i, j) => settle(pick(data, i, j)))
+  } catch (e) {
+    if (e instanceof EvalSignal) throw e
+    const err = e instanceof FormulaError ? e : ERR.VALUE
+    return fill(() => err)
+  } finally {
+    leave?.()
+  }
+}
+
+/**
+ * Evaluate a dynamic array formula: no implicit intersection, and all the values it gives, as rows (one row of one
+ * value when it gives a single one). Those spill over the cells next to the formula's.
+ */
+export function evaluateDynamic(ast: Ast, ctx: EvalContext): Value[][] {
+  let leave: (() => void) | undefined
+  try {
+    leave = datesBefore()
+    const ev = reader(ast, ctx)
+    const v = ev.evaluate(ast, false)
+    if (v instanceof UnionV || v instanceof RefsV) return [[ERR.VALUE]]
+    const data = ev.toArray(v)
+    if (!data.length || !data[0].length) return [[ERR.CALC]]
+    return data.map((row) => row.map(settle))
+  } catch (e) {
+    if (e instanceof EvalSignal) throw e
+    return [[e instanceof FormulaError ? e : ERR.VALUE]]
+  } finally {
+    leave?.()
+  }
+}
+
+/**
+ * The cells a formula gives, when it gives a range (a reference, a defined name, OFFSET, INDIRECT…): what the source
+ * of a list names. `sheet` as the formula says it (undefined: its own). Undefined when it gives values, or an error.
+ */
+export function evaluateRange(ast: Ast, ctx: EvalContext): { sheet: string | undefined; r0: number; c0: number; r1: number; c1: number } | undefined {
+  let leave: (() => void) | undefined
+  try {
+    leave = datesBefore()
+    const v = reader(ast, ctx).evaluate(ast, false)
+    return v instanceof RangeV ? { sheet: v.sheet, r0: v.r0, c0: v.c0, r1: v.r1, c1: v.c1 } : undefined
+  } catch (e) {
+    if (e instanceof EvalSignal) throw e
+    return undefined
+  } finally {
+    leave?.()
+  }
+}
+
+/** Parse + evaluate. Syntax errors evaluate to #NAME?. */
+export function evaluateFormula(text: string, ctx: EvalContext): Value {
+  let ast: Ast
+  try {
+    ast = parseFormula(text)
+  } catch (e) {
+    if (e instanceof FormulaSyntaxError) return ERR.NAME
+    return ERR.VALUE
+  }
+  return evaluate(ast, ctx)
+}

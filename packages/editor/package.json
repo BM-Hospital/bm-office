@@ -1,0 +1,15 @@
+{
+  "name": "bm-office-editor",
+  "private": true,
+  "type": "module",
+  "imports": {
+    "#default-worker": {
+      "browser": "./src/core/default-worker.ts",
+      "default": "./src/core/no-default-worker.ts"
+    }
+  },
+  "peerDependencies": {
+    "react": ">=18",
+    "react-dom": ">=18"
+  }
+}
