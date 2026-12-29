@@ -1,7 +1,12 @@
 {
   "name": "bm-office",
   "version": "0.1.0",
+  "homepage": "https://bm-hospital.github.io/bm-office/",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/BM-Hospital/bm-office.git"
+  },
   "files": [
     "dist"
   ],

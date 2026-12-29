@@ -2,7 +2,13 @@
 
 [GitHub Pages](https://bm-hospital.github.io/bm-office/) · [Playground](https://bm-hospital.github.io/bm-office/playground.html) · [Releases](https://github.com/BM-Hospital/bm-office/releases)
 
-CI kiểm tra các pull request vào `main`, các lần đẩy lên `main` và tag mới. Sau khi kiểm tra thành công, `main` cập nhật GitHub Pages. Mỗi tag mới tạo một GitHub Release kèm gói `.tgz` theo phiên bản trong `package.json`. Cập nhật phiên bản trước khi tạo tag tương ứng. Workflow không chạy `npm publish`.
+CI kiểm tra các pull request vào `main`, các lần đẩy lên `main` và tag mới. Sau khi kiểm tra thành công, `main` cập nhật GitHub Pages. Mỗi tag mới tạo GitHub Release hoặc đính kèm gói `.tgz` vào release đã có.
+
+Để phát hành lên npm, tạo tag mới trên `main` trong GitHub Releases. CI dùng secret `NPM_TOKEN` để phát hành chính gói `.tgz` đã kiểm tra. Phiên bản lấy từ tag và chỉ được cập nhật trong môi trường CI.
+
+- `v0.1.0` hoặc `0.1.0` phát hành `bm-office@0.1.0` với nhãn `latest`.
+- `v0.2.0-beta.1` phát hành bản thử nghiệm với nhãn `next`.
+- Tag không theo mẫu phiên bản chỉ tạo GitHub Release. Chỉnh sửa release mà không tạo tag mới không kích hoạt phát hành.
 
 Gói npm `bm-office` cung cấp ba module ESM cho trình duyệt và Node.js, kèm kiểu TypeScript. Cài bằng `pnpm add bm-office` và import theo định dạng cần dùng.
 

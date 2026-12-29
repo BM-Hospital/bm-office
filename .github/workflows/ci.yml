@@ -15,6 +15,8 @@ jobs:
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    outputs:
+      npm_tag: ${{ steps.version.outputs.npm_tag }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -39,9 +41,31 @@ jobs:
         if: github.ref == 'refs/heads/main'
         with:
           path: docs/dist
-      - name: Pack the tested library
+      - name: Set package version from the Git tag
+        id: version
         if: github.event_name == 'push' && github.ref_type == 'tag'
-        run: npm pack --ignore-scripts
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [[ "$TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            version="${TAG#v}"
+            npm version "$version" --no-git-tag-version --allow-same-version --ignore-scripts
+            test "$(node -p "require('./package.json').version")" = "$version"
+            if [[ "$version" == *-* ]]; then
+              echo "npm_tag=next" >> "$GITHUB_OUTPUT"
+            else
+              echo "npm_tag=latest" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "::notice::Non-version tag. Creating a GitHub Release only."
+          fi
+      - name: Pack the tested library
+        run: npm pack --ignore-scripts --silent
+      - name: Check npm publication
+        if: steps.version.outputs.npm_tag != ''
+        env:
+          DIST_TAG: ${{ steps.version.outputs.npm_tag }}
+        run: npm publish ./bm-office-*.tgz --dry-run --tag "$DIST_TAG" --access public --ignore-scripts
       - uses: actions/upload-artifact@v7
         if: github.event_name == 'push' && github.ref_type == 'tag'
         with:
@@ -81,4 +105,31 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
-        run: gh release create "$TAG" bm-office-*.tgz --verify-tag --generate-notes --title "$TAG"
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" bm-office-*.tgz --clobber
+          else
+            gh release create "$TAG" bm-office-*.tgz --verify-tag --generate-notes --title "$TAG"
+          fi
+
+  publish:
+    needs: [check, release]
+    if: github.event_name == 'push' && github.ref_type == 'tag' && needs.check.outputs.npm_tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org/
+      - uses: actions/download-artifact@v8
+        with:
+          name: package
+      - name: Publish the release tarball to npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          DIST_TAG: ${{ needs.check.outputs.npm_tag }}
+        run: |
+          test -n "$NODE_AUTH_TOKEN" || { echo "::error::Missing NPM_TOKEN"; exit 1; }
+          npm publish ./bm-office-*.tgz --access public --tag "$DIST_TAG" --ignore-scripts
