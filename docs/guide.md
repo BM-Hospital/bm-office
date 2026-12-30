@@ -31,6 +31,31 @@ const editor = mount(document.getElementById('office')!, {
 
 Dùng **Ctrl+S** để tải bản đã chỉnh sửa. Với React, bạn cũng có thể import `DocViewer` từ cùng module. Editor có worker riêng nên chỉ nên tải khi người dùng mở màn hình chỉnh sửa.
 
+### Điều khiển Word từ ứng dụng
+
+Sau khi tài liệu đã tải, dùng `controller` của `mount()` hoặc truyền `createViewerController()` vào `DocViewer`.
+
+```ts
+const editor = viewer.controller
+const unsubscribe = editor.onChange(() => {
+  // Chỉ báo thay đổi. Đọc nội dung khi người dùng cần lưu.
+  markAsEdited()
+})
+editor.replaceText('<#NAME;>', 'Nguyễn An')
+editor.insertText('Nội dung tại con trỏ')
+await editor.insertImage(imageBlob)
+const selected = editor.getImages().find((image) => image.selected)
+if (selected) await editor.replaceImage(selected.id, otherImageBlob)
+const text = editor.getText()
+const raw = await editor.getRTF()
+await editor.setRTF(raw)
+unsubscribe()
+```
+
+`getRTF()` trả về chuỗi byte RTF, mỗi ký tự ứng với một byte. Dùng `getRTFBlob()` để tải tệp hoặc gửi nhị phân. Cả hai giữ trạng thái chưa lưu và không gọi `onSave`. Nếu tài liệu thay đổi trong khi xuất, hãy đọc lại. `setRTF()` thay toàn bộ tài liệu, kể cả chỉnh sửa chưa lưu. Lưu trước nếu cần giữ bản cũ.
+
+`replaceText` phân biệt hoa thường, hỗ trợ cả ô bảng và chuỗi nằm trên nhiều đoạn định dạng trong một đoạn văn. Phạm vi là thân tài liệu, chưa gồm đầu trang, chân trang hoặc hộp chữ. Kích thước ảnh tính bằng point. Lấy lại ID ảnh sau khi thay đổi nội dung.
+
 ### Chỉnh sửa bảng trong Word
 
 Bấm vào ô để nhập nội dung, kể cả trong bảng lồng nhau. Di chuột lên bảng rồi kéo ô vuông ở góc dưới bên phải để thay đổi chiều rộng và chiều cao. Kéo đường phân cách giữa các cột để chỉnh riêng chiều rộng cột. Chiều cao hàng tối thiểu phụ thuộc vào nội dung. Tay nắm ở góc chỉ hiện khi bảng nằm trọn trên một trang.

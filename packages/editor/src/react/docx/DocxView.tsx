@@ -2110,7 +2110,18 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
     }
   }, [ctl, editor, isEditing])
   const publishedSelection = useRef<Sel | null>(null)
+  const editableHost = useRef<DocxEditor | null>(null)
+  useIsoLayoutEffect(() => {
+    editableHost.current = isEditing ? editor : null
+    return () => { editableHost.current = null }
+  }, [editor, isEditing])
   const publishFormat = useViewCommands(ctl, {
+    getText: () => editor.bodyText(),
+    getImages: () => editor.bodyImages(),
+    replaceText: isEditing ? (key, value) => editor.replaceLiteral(key, value) : undefined,
+    insertText: isEditing ? text => editor.insertHostText(text) : undefined,
+    insertImage: isEditing ? file => editor.hostImage(file, () => editableHost.current === editor) : undefined,
+    replaceImage: isEditing ? (id, file) => editor.hostImage(file, () => editableHost.current === editor, id) : undefined,
     setZoom,
     goto: (id) => gotoBlock(Number(id)),
     gotoPage: (n) => {
@@ -2132,6 +2143,9 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
       if (isEditing && sel) editor.input.withFormatSelection(sel, () => applyDocx(editor, c))
     },
   })
+  useEffect(() => {
+    if (done) ctl?.wordLoaded(done.error)
+  }, [ctl, done])
   useEffect(() => {
     if (!ctl) return
     if (!isEditing) return publishFormat(null)

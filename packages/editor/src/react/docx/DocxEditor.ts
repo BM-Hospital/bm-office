@@ -31,7 +31,8 @@ import { Clipboard, eachRun, held, onceKey, type Clip } from './own-clipboard'
 import { GONE, OBJECT, retyped, TAKEN, typedLinks } from './autoformat'
 import { pictureKey } from './own-pictures'
 import { blankPara, cellsIn, columnsIn, deleteCol, deleteRow, distributeCols, fillCells, gridOf, insertCol, insertRow, mergeCells, newRowAt, newTable, notElsewhere, patchCells, placedCells, rectOf, sameBlock, setBorders, shareWidth, tableFromRows, tableOfCells, unmergeCell, type BorderPreset, type CellRect } from './tables'
-import { changeSpans, hasChanges, resolveBreaks, resolveMarks, resolveRuns, trackEdit, wholeDeleted } from './track'
+import type { WordImage } from '../controller'
+import { changeSpans, findLive, hasChanges, resolveBreaks, resolveMarks, resolveRuns, trackEdit, wholeDeleted } from './track'
 import { keepCells, mergedInto } from './cells'
 import type { Lines } from './paginate'
 import { eachParagraph, type Story } from './walk'
@@ -460,6 +461,15 @@ const linked = (r: RRun, href: string, lk: string): RRun => ({ ...r, href, lk, s
 
 /** the fonts of code, as a save of Markdown tells them */
 const CODE_FONT = /courier|mono|consolas|menlo|fira code|source code/i
+
+let imageSerial = 0
+
+/** Literal matches use the same offset mapping for tracked deletions as the Find toolbar. */
+function literalMatches(text: string, key: string): [number, number][] {
+  const matches: [number, number][] = []
+  for (let i = text.indexOf(key); i !== -1; i = text.indexOf(key, i + key.length)) matches.push([i, i + key.length])
+  return matches
+}
 
 export class DocxEditor implements RichHost<Paragraph> {
   readonly input: RichInput
@@ -3304,6 +3314,87 @@ export class DocxEditor implements RichHost<Paragraph> {
   private fitted({ w, h }: { w: number; h: number }, pa: string, room = this.roomAt(pa)) {
     const scale = Math.min(1, room / Math.max(1, w * 0.75), this.heightAt(path(pa)[0]) / Math.max(1, h * 0.75))
     return { w: +(w * 0.75 * scale).toFixed(1), h: +(h * 0.75 * scale).toFixed(1) }
+  }
+
+  bodyText(): string {
+    const lines: string[] = []
+    eachParagraph(this.st.blocks, (p, spot) => {
+      if (!spot.hidden) lines.push(p.runs.map(x => x.t === 'text' && x.tc?.k !== 'del' ? x.text : '').join(''))
+    }, x => x.t === 'box' && (!!x.hidden || x.tc?.k === 'del'))
+    return lines.join('\n')
+  }
+
+  replaceLiteral(key: string, value: string): number {
+    // The object marker represents pictures, fields and other non-text runs.
+    if (!key || key.includes('\uFFFC') || key === value) return 0
+    const matches: { pa: string; a: number; b: number }[] = []
+    eachParagraph(this.st.blocks, (p, { pa, hidden }) => {
+      if (hidden || !pa || p.ro || p.pid === undefined) return
+      for (const [a, b] of findLive(p.runs, key, Infinity, literalMatches)) matches.push({ pa, a, b })
+    }, () => true)
+    if (matches.length) this.replaceAll(matches, value)
+    return matches.length
+  }
+
+  private hostSelection(): Sel {
+    const sel = this.pendingSel ?? this.input.sel()
+    if (sel && this.para(sel.a.pa) && this.para(sel.f.pa)) return sel
+    const end = this.all()?.f
+    if (!end) throw new Error('No editable Word paragraph')
+    return { a: end, f: end }
+  }
+
+  insertHostText(text: string) {
+    if (text) opInsert(this, this.hostSelection(), text, { apart: true })
+  }
+
+  private imageIds = new WeakMap<Inline, number>()
+
+  private visitImages(see: (x: Extract<Inline, { t: 'img' }>, id: string, pa: string, o: number) => void) {
+    eachParagraph(this.st.blocks, (p, { pa, hidden }) => {
+      if (hidden || !pa || p.pid === undefined || p.ro) return
+      let o = 0
+      for (const x of p.runs) {
+        if (x.t === 'img' && !x.hidden && x.away === undefined && x.tc?.k !== 'del') {
+          let id = this.imageIds.get(x)
+          if (!id) this.imageIds.set(x, id = ++imageSerial)
+          see(x, `${id}:${pa}:${o}`, pa, o)
+        }
+        o += x.t === 'text' ? x.text.length : 1
+      }
+    }, () => true)
+  }
+
+  bodyImages(): WordImage[] {
+    const selected = this.imageSel()?.a
+    const out: WordImage[] = []
+    this.visitImages((x, id, pa, o) => {
+      out.push({ id, width: x.w, height: x.h, selected: selected?.pa === pa && selected.o === o })
+    })
+    return out
+  }
+
+  async hostImage(file: Blob, active: () => boolean, id?: string) {
+    const sel = this.hostSelection()
+    const before = this.writes
+    const added = await this.addPicture(file, [])
+    if (!added) throw new Error('Could not read image')
+    if (!active() || this.client.closed || this.writes !== before) throw new Error('Document changed while reading image')
+    const { path: target, rid } = added
+    if (id === undefined) {
+      const dims = this.fitted(added.dims, ordered(this, sel)[0].pa)
+      opInsertRuns(this, sel, [[{ t: 'img', target, rid, ...dims } as RRun]], { label: 'image' })
+      if (this.writes === before) throw new Error('Image was not inserted')
+      return
+    }
+    let at: Pos | undefined
+    this.visitImages((x, key, pa, o) => {
+      if (key === id && !this.refused(x, 'replace')) at = { pa, o }
+    })
+    if (!at) throw new Error('Image not found or not replaceable')
+    const range = { a: at, f: { pa: at.pa, o: at.o + 1 } }
+    const replaced = this.patchObjects(range, x => x.t === 'img' ? { ...x, target, rid, crop: undefined, repl: !!x.src } : x)
+    if (!replaced) throw new Error('Image was not replaced')
   }
 
   async insertImages(files: Blob[], at?: Sel) {

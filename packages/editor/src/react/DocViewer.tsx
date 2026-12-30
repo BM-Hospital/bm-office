@@ -380,7 +380,26 @@ function Viewer(props: DocViewerProps) {
       saveSession.live = false
     }
   }, [saveSession])
-  const viewCtl = useMemo(() => ctl.createView(), [ctl, client])
+  const pendingRtf = useRef<{ file: Blob; resolve: () => void; reject: (e: Error) => void } | null>(null)
+  const viewCtl = useMemo(() => ctl.createView((message) => {
+    const pending = pendingRtf.current
+    // The previous view can still report its completed load during the source transition.
+    if (!pending || !client || openedFrom.get(client) !== pending.file) return
+    pendingRtf.current = null
+    if (message) pending.reject(new Error(message))
+    else pending.resolve()
+  }), [ctl, client])
+  useEffect(() => {
+    const pending = pendingRtf.current
+    if (pending && (opened?.src !== pending.file || error)) {
+      pendingRtf.current = null
+      pending.reject(new Error('RTF load failed or was superseded'))
+    }
+  }, [opened?.src, error])
+  useEffect(() => () => {
+    pendingRtf.current?.reject(new Error('Viewer closed'))
+    pendingRtf.current = null
+  }, [ctl])
   // what the file is called: of a preview of the edited source, the one it is a preview of
   const clientName = (opened?.live ? opened.label : loadName) || client?.name
   // a PDF file: shown as it is, view only (nothing in it is edited, commented on or shared live)
@@ -569,11 +588,12 @@ function Viewer(props: DocViewerProps) {
     (d: boolean) => {
       if (!d || !saveSession.live) return
       saveSession.revision++
+      ctl.edited()
       edits.current++
       if (!room.current) saveSession.local = saveSession.revision
       publish()
     },
-    [publish, saveSession],
+    [publish, saveSession, ctl],
   )
   // a comment is part of the file: unsaved like an edit, in every editor
   useEffect(() => {
@@ -1248,14 +1268,41 @@ function Viewer(props: DocViewerProps) {
   useEffect(() => {
     ctl.update({ kind: client?.kind ?? null, loading: busy, editing: docEditable, canEdit: !!client && editAllowed && canEdit, dirty, saving })
   }, [ctl, client, busy, docEditable, editAllowed, canEdit, dirty, saving])
-  const commands = useRef({ editAllowed, save: saveFile, fileActions, cmCtl })
-  commands.current = { editAllowed, save: () => saveFile(), fileActions, cmCtl }
+  const getRTFBlob = async () => {
+    if (!client || client.kind !== 'docx' || !canSave || pendingRtf.current) throw new Error('Word export unavailable')
+    await fileOps.current?.flush?.()
+    const revision = saveSession.revision
+    if (!saveSession.live) throw new Error('Document closed')
+    const file = await client.call('save', 'rtf')
+    if (!saveSession.live || pendingRtf.current || revision !== saveSession.revision) throw new Error('Document changed while exporting')
+    return file
+  }
+  const setRTF = async (raw: string) => {
+    if (props.collab || !/^\{\\rtf\d/.test(raw.trimStart())) throw new Error('Expected standalone RTF')
+    const bytes = new Uint8Array(raw.length)
+    for (let i = 0; i < raw.length; i++) {
+      const code = raw.charCodeAt(i)
+      if (code > 255) throw new Error('Encode Unicode in raw RTF using RTF escapes')
+      bytes[i] = code
+    }
+    const file = new File([bytes], 'document.rtf', { type: 'application/rtf' })
+    trial.current?.abort()
+    pendingRtf.current?.reject(new Error('RTF load superseded'))
+    return new Promise<void>((resolve, reject) => {
+      pendingRtf.current = { file, resolve, reject }
+      show({ src: file, name: file.name, converted: false })
+    })
+  }
+  const commands = useRef({ editAllowed, save: saveFile, fileActions, cmCtl, getRTFBlob, setRTF })
+  commands.current = { editAllowed, save: () => saveFile(), fileActions, cmCtl, getRTFBlob, setRTF }
   useIsoLayoutEffect(() => {
     return ctl.attachViewer({
       setEditing: (on) => {
         if (!on || commands.current.editAllowed) setEditing(on)
       },
       save: () => commands.current.save(),
+      getRTFBlob: () => commands.current.getRTFBlob(),
+      setRTF: raw => commands.current.setRTF(raw),
       fileAction: (id) => commands.current.fileActions.run(id),
       toggleComments: (open) => commands.current.cmCtl?.toggle(open),
     })

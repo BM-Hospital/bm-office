@@ -42,10 +42,13 @@ export function eachParagraph(blocks: Block[], see: (p: Paragraph, spot: Spot) =
       o += r.t === 'text' ? r.text.length : 1
     }
   }
-  /** a block inside a text box or a cell of a cell: it has no address of its own */
+  /** Nested cells keep their full address. A text box has no editable address. */
   const inner = (b: Block, spot: Spot) => {
     if (b.t === 'p') paragraph(b, spot)
-    else if (b.t === 'tbl') for (const r of b.rows) for (const c of r.cells) for (const x of c.blocks) inner(x, isHidden(r) ? { ...spot, hidden: true } : spot)
+    else if (b.t === 'tbl')
+      b.rows.forEach((r, ri) => r.cells.forEach((c, ci) => c.blocks.forEach((x, pi) =>
+        inner(x, { ...spot, hidden: spot.hidden || isHidden(r), pa: spot.pa === undefined ? undefined : `${spot.pa}.${ri}.${ci}.${pi}` }),
+      )))
   }
   blocks.forEach((b, bi) => {
     if (b.t === 'p') paragraph(b, { bi, at: String(bi), pa: String(bi) })
@@ -56,7 +59,7 @@ export function eachParagraph(blocks: Block[], see: (p: Paragraph, spot: Spot) =
             const at = `${bi}.${ri}`
             const row = isHidden(r) ? { bi, at, hidden: true } : { bi, at }
             if (x.t === 'p') paragraph(x, { ...row, pa: `${at}.${ci}.${pi}` })
-            else inner(x, row)
+            else inner(x, { ...row, pa: `${at}.${ci}.${pi}` })
           }),
         ),
       )

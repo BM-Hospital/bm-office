@@ -35,6 +35,8 @@ jobs:
       - run: pnpm docs:build
         env:
           DOCS_BASE: /bm-office/
+      - name: Test the Word controller in Chrome
+        run: node tests/word-controller.mjs
       - name: Test the built playground in Chrome
         run: node scripts/test-pages.mjs
       - uses: actions/upload-pages-artifact@v5

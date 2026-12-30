@@ -93,6 +93,16 @@ export type FormatCommand =
 /** the editors' names for the marks */
 export const MARK_KEY = { bold: 'b', italic: 'i', underline: 'u', strike: 'strike' } as const
 
+/** One embedded image in an editable Word paragraph. Dimensions are in points.
+ * IDs identify occurrences, even when several images use the same media file.
+ * Refresh them after editing or reloading the document. */
+export interface WordImage {
+  id: string
+  width: number
+  height: number
+  selected: boolean
+}
+
 /** commands a mounted view runs (each optional: not every view has all of them) */
 export interface ViewCommands {
   setZoom?(z: Zoom): void
@@ -100,6 +110,12 @@ export interface ViewCommands {
   gotoPage?(n: number): void
   undo?(): void
   redo?(): void
+  getText?(): string
+  insertText?(text: string): void
+  replaceText?(key: string, value: string): number
+  getImages?(): WordImage[]
+  insertImage?(file: Blob): Promise<void>
+  replaceImage?(id: string, file: Blob): Promise<void>
   present?(): void
   format?(cmd: FormatCommand): void
 }
@@ -108,6 +124,8 @@ export interface ViewCommands {
 export interface ViewerCommands {
   setEditing(on: boolean): void
   save(): Promise<void>
+  getRTFBlob(): Promise<Blob>
+  setRTF(raw: string): Promise<void>
   fileAction(id: string): void
   toggleComments(open?: boolean): void
 }
@@ -117,6 +135,7 @@ type ViewerPublication = Omit<ViewerState, keyof ViewState | 'rev'>
 
 /** Internal, document-scoped publication and command registration. Never part of the host API. */
 export interface ViewController {
+  wordLoaded(error?: string): void
   activate(): () => void
   update(state: Partial<ViewState>): void
   attachView(commands: ViewCommands): () => void
@@ -177,6 +196,34 @@ export class InternalViewerController {
 
   snapshot = () => this.state
 
+  private changes = new Set<() => void>()
+
+  /** Subscribe to edits, including edits made while already dirty. */
+  onChange = (listener: () => void) => {
+    this.changes.add(listener)
+    return () => { this.changes.delete(listener) }
+  }
+
+  /** Read a snapshot without downloading, marking it saved or calling onSave. */
+  getRTFBlob = async (): Promise<Blob> => {
+    if (!this.viewer) throw new Error('Viewer is not mounted')
+    return this.viewer.getRTFBlob()
+  }
+
+  /** Raw byte string. Each character represents one byte, including ANSI and binary data. */
+  getRTF = async (): Promise<string> => {
+    const data = new Uint8Array(await (await this.getRTFBlob()).arrayBuffer())
+    const parts: string[] = []
+    for (let i = 0; i < data.length; i += 8192) parts.push(String.fromCharCode(...data.subarray(i, i + 8192)))
+    return parts.join('')
+  }
+
+  /** Explicitly replace the open document, discarding any outstanding edits. */
+  setRTF = async (raw: string): Promise<void> => {
+    if (!this.viewer) throw new Error('Viewer is not mounted')
+    await this.viewer.setRTF(raw)
+  }
+
   // ---------------------------------------------------------------- commands
 
   setEditing = (on: boolean) => {
@@ -230,6 +277,33 @@ export class InternalViewerController {
     if (command) this.view?.format?.(command)
   }
 
+  /** Body text in reading order, including tables, skipping deleted text. */
+  getText = (): string => this.view?.getText?.() ?? ''
+
+  /** Insert at the active or last Word selection, otherwise append. */
+  insertText = (text: string): void => {
+    if (!this.view?.insertText) throw new Error('Word editor is not ready')
+    this.view.insertText(text)
+  }
+
+  /** Replace case-sensitive literal matches in editable Word paragraphs in one undo step. */
+  replaceText = (key: string, value: string): number => this.view?.replaceText?.(key, value) ?? 0
+
+  /** Embedded pictures in body paragraphs and table cells, including the current selection. */
+  getImages = (): WordImage[] => this.view?.getImages?.() ?? []
+
+  /** Insert a supported image at the active or last Word selection, otherwise append. */
+  insertImage = async (file: Blob): Promise<void> => {
+    if (!this.view?.insertImage) throw new Error('Word editor is not ready')
+    await this.view.insertImage(file)
+  }
+
+  /** Replace one occurrence, preserving its size and position. Rejects stale IDs. */
+  replaceImage = async (id: string, file: Blob): Promise<void> => {
+    if (!this.view?.replaceImage) throw new Error('Word editor is not ready')
+    await this.view.replaceImage(id, file)
+  }
+
   print = () => {
     this.fileAction('print')
   }
@@ -275,6 +349,11 @@ export class InternalViewerController {
     const owner = {}
     const owns = () => this.owner === owner
     return {
+      edited: () => {
+        if (owns()) for (const listener of this.changes) queueMicrotask(() => {
+          if (owns() && this.changes.has(listener)) listener()
+        })
+      },
       attachViewer: (commands: ViewerCommands) => {
         this.owner = owner
         this.viewer = commands
@@ -291,10 +370,11 @@ export class InternalViewerController {
       update: (state: Partial<ViewerPublication>) => {
         if (owns()) this.update(state)
       },
-      createView: (): ViewController => {
+      createView: (loaded?: (error?: string) => void): ViewController => {
         const viewOwner = {}
         const current = () => owns() && this.viewOwner === viewOwner
         return {
+          wordLoaded: (error) => { if (current()) loaded?.(error) },
           activate: () => {
             if (!owns()) return () => {}
             this.viewOwner = viewOwner
@@ -328,7 +408,9 @@ export class InternalViewerController {
 
 /** Host API; publishing and lifecycle methods belong to the engine. */
 export type ViewerController = { readonly [controllerBrand]: true } & Pick<InternalViewerController,
+  'getRTF' | 'getRTFBlob' | 'setRTF' | 'onChange' |
   'subscribe' | 'snapshot' | 'setEditing' | 'save' | 'undo' | 'redo' | 'setZoom' | 'zoomIn' | 'zoomOut' |
+  'getText' | 'insertText' | 'replaceText' | 'getImages' | 'insertImage' | 'replaceImage' |
   'goto' | 'gotoPage' | 'present' | 'format' | 'print' | 'fileAction' | 'toggleComments'>
 
 export const createViewerController = (): ViewerController => new InternalViewerController()
@@ -357,7 +439,14 @@ export function useViewCommands(ctl: ViewController | null, commands: ViewComman
   const latest = useLatest(commands)
   const registration = useMemo(() => {
     const call = <K extends keyof ViewCommands>(k: K) => ((...a: unknown[]) => (latest.current[k] as ((...x: unknown[]) => void) | undefined)?.(...a)) as ViewCommands[K]
-    const view = { setZoom: call('setZoom'), goto: call('goto'), gotoPage: call('gotoPage'), undo: call('undo'), redo: call('redo'), present: call('present'), format: call('format') }
+    const view = {
+      get getText() { return latest.current.getText },
+      get replaceText() { return latest.current.replaceText },
+      get insertText() { return latest.current.insertText },
+      get getImages() { return latest.current.getImages },
+      get insertImage() { return latest.current.insertImage },
+      get replaceImage() { return latest.current.replaceImage },
+      setZoom: call('setZoom'), goto: call('goto'), gotoPage: call('gotoPage'), undo: call('undo'), redo: call('redo'), present: call('present'), format: call('format') }
     return { view, publishFormat: (format: TextFormat | null) => ctl?.publishFormat(view, format) }
   }, [ctl, latest])
   useEffect(() => ctl?.attachView(registration.view), [ctl, registration])
