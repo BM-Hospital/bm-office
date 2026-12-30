@@ -7,7 +7,8 @@ const samples = [
   { label: 'Excel', kind: 'xlsx', file: 'chi-phi.xlsx', color: '#118261' },
   { label: 'PowerPoint', kind: 'pptx', file: 'ke-hoach.pptx', color: '#d45128' },
 ]
-const { isDark } = useData()
+const { isDark, lang } = useData()
+const en = lang.value === 'en-US'
 const router = useRouter()
 const previous = router.onBeforeRouteChange
 const picker = ref<HTMLInputElement>()
@@ -20,7 +21,11 @@ const expanded = ref(false)
 let editor: MountedViewer | undefined
 let host: HTMLDivElement
 let request = 0
-const canLeave = () => !dirty.value || window.confirm('Tệp còn thay đổi chưa lưu. Bạn muốn bỏ thay đổi và tiếp tục?')
+const canLeave = () =>
+  !dirty.value ||
+  window.confirm(
+    en ? 'Discard unsaved changes and continue?' : 'Tệp còn thay đổi chưa lưu. Bạn muốn bỏ thay đổi và tiếp tục?',
+  )
 async function load(source: File | string) {
   if (!canLeave()) return
   const id = ++request
@@ -31,7 +36,7 @@ async function load(source: File | string) {
       import('bm-office/editor'),
       typeof source === 'string'
         ? fetch(withBase('/demo/' + source)).then(async (res) => {
-            if (!res.ok) throw new Error('Không tải được tệp mẫu.')
+            if (!res.ok) throw new Error(en ? 'Could not load the sample.' : 'Không tải được tệp mẫu.')
             return new File([await res.blob()], source)
           })
         : source,
@@ -44,69 +49,71 @@ async function load(source: File | string) {
       name: file.name,
       editable: true,
       theme: isDark.value ? 'dark' : 'light',
-      locale: 'vi-VN',
-      strings: {
-        file: {
-          menu: 'Tệp',
-          new: 'Tạo mới',
-          newDocx: 'Văn bản',
-          newXlsx: 'Bảng tính',
-          newPptx: 'Bản trình bày',
-          open: 'Mở…',
-          save: 'Lưu',
-          rename: 'Đổi tên…',
-          downloadAs: 'Tải xuống dưới dạng',
-          print: 'In',
-          details: 'Thông tin tài liệu',
-          importCsv: 'Nhập CSV vào trang tính mới…',
-        },
-        zoom: { fit: 'Vừa' },
-        edit: {
-          undo: 'Hoàn tác',
-          redo: 'Làm lại',
-          bold: 'In đậm',
-          italic: 'In nghiêng',
-          underline: 'Gạch chân',
-          strike: 'Gạch ngang',
-          textColor: 'Màu chữ',
-          automatic: 'Tự động',
-          font: 'Phông chữ',
-        },
-        toolbar: { label: 'Thanh công cụ', fontSize: 'Cỡ chữ', moreTools: 'Công cụ khác' },
-        docx: {
-          review: 'Xem lại',
-          status: (p, n, w, locale, sel) =>
-            `Trang ${p}/${n} · ${sel === undefined ? '' : sel + '/'}${w.toLocaleString(locale)} từ`,
-        },
-        xlsx: {
-          rowsMenu: 'Hàng',
-          status: (r, c) => `${r.toLocaleString('vi-VN')} hàng × ${c.toLocaleString('vi-VN')} cột`,
-        },
-        pptx: {
-          show: 'Trình chiếu',
-          present: 'Trình chiếu',
-          insert: 'Chèn',
-          slide: 'Trang chiếu',
-          layout: 'Bố cục',
-          arrange: 'Sắp xếp',
-          clickToEdit: 'Chọn hình hoặc văn bản để chỉnh sửa',
-          status: (i, n) => `Trang chiếu ${i}/${n}`,
-        },
-        kind: { docx: 'Tài liệu Word', xlsx: 'Bảng tính Excel', pptx: 'Bản trình bày PowerPoint' },
-        converted: { rtf: 'Văn bản định dạng RTF' },
-        common: { cancel: 'Hủy', close: 'Đóng', save: 'Lưu', delete: 'Xóa', edit: 'Sửa', apply: 'Áp dụng' },
-        bar: {
-          view: 'Xem',
-          edit: 'Chỉnh sửa',
-          save: 'Lưu',
-          download: 'Tải xuống',
-          comments: 'Bình luận',
-          saveTitle: 'Lưu bản sao (Ctrl+S)',
-          opening: 'Đang mở…',
-          toEdit: 'Chỉnh sửa tài liệu',
-          toView: 'Chuyển sang chế độ xem',
-        },
-      },
+      locale: lang.value,
+      strings: en
+        ? undefined
+        : {
+            file: {
+              menu: 'Tệp',
+              new: 'Tạo mới',
+              newDocx: 'Văn bản',
+              newXlsx: 'Bảng tính',
+              newPptx: 'Bản trình bày',
+              open: 'Mở…',
+              save: 'Lưu',
+              rename: 'Đổi tên…',
+              downloadAs: 'Tải xuống dưới dạng',
+              print: 'In',
+              details: 'Thông tin tài liệu',
+              importCsv: 'Nhập CSV vào trang tính mới…',
+            },
+            zoom: { fit: 'Vừa' },
+            edit: {
+              undo: 'Hoàn tác',
+              redo: 'Làm lại',
+              bold: 'In đậm',
+              italic: 'In nghiêng',
+              underline: 'Gạch chân',
+              strike: 'Gạch ngang',
+              textColor: 'Màu chữ',
+              automatic: 'Tự động',
+              font: 'Phông chữ',
+            },
+            toolbar: { label: 'Thanh công cụ', fontSize: 'Cỡ chữ', moreTools: 'Công cụ khác' },
+            docx: {
+              review: 'Xem lại',
+              status: (p, n, w, locale, sel) =>
+                `Trang ${p}/${n} · ${sel === undefined ? '' : sel + '/'}${w.toLocaleString(locale)} từ`,
+            },
+            xlsx: {
+              rowsMenu: 'Hàng',
+              status: (r, c) => `${r.toLocaleString('vi-VN')} hàng × ${c.toLocaleString('vi-VN')} cột`,
+            },
+            pptx: {
+              show: 'Trình chiếu',
+              present: 'Trình chiếu',
+              insert: 'Chèn',
+              slide: 'Trang chiếu',
+              layout: 'Bố cục',
+              arrange: 'Sắp xếp',
+              clickToEdit: 'Chọn hình hoặc văn bản để chỉnh sửa',
+              status: (i, n) => `Trang chiếu ${i}/${n}`,
+            },
+            kind: { docx: 'Tài liệu Word', xlsx: 'Bảng tính Excel', pptx: 'Bản trình bày PowerPoint' },
+            converted: { rtf: 'Văn bản định dạng RTF' },
+            common: { cancel: 'Hủy', close: 'Đóng', save: 'Lưu', delete: 'Xóa', edit: 'Sửa', apply: 'Áp dụng' },
+            bar: {
+              view: 'Xem',
+              edit: 'Chỉnh sửa',
+              save: 'Lưu',
+              download: 'Tải xuống',
+              comments: 'Bình luận',
+              saveTitle: 'Lưu bản sao (Ctrl+S)',
+              opening: 'Đang mở…',
+              toEdit: 'Chỉnh sửa tài liệu',
+              toView: 'Chuyển sang chế độ xem',
+            },
+          },
       onDirtyChange(value) {
         dirty.value = value
       },
@@ -148,19 +155,21 @@ onBeforeUnmount(() => {
 <template>
   <main class="studio" :class="{ expanded }">
     <div class="tools">
-      <span class="caption">Tệp mẫu</span>
+      <span class="caption">{{ en ? 'Samples' : 'Tệp mẫu' }}</span>
       <button
         v-for="s in samples"
         :key="s.kind"
         class="sample"
         :style="{ '--accent': s.color }"
         :aria-pressed="s.kind === active"
-        :aria-label="'Mở tệp mẫu ' + s.label"
+        :aria-label="(en ? 'Open sample ' : 'Mở tệp mẫu ') + s.label"
         @click="load(s.file)"
       >
         <b>{{ s.label[0] }}</b><span>{{ s.label }}</span>
       </button>
-      <span class="state" role="status">{{ busy ? 'Đang mở…' : dirty ? 'Chưa lưu' : '' }}</span>
+      <span class="state" role="status">{{
+        busy ? (en ? 'Opening…' : 'Đang mở…') : dirty ? (en ? 'Unsaved' : 'Chưa lưu') : ''
+      }}</span>
       <input
         ref="picker"
         hidden
@@ -171,9 +180,13 @@ onBeforeUnmount(() => {
       <button class="open" @click="picker?.click()">
         <svg viewBox="0 0 24 24" aria-hidden="true">
           <path d="M3 18V5a1 1 0 0 1 1-1h6l2 3h8a1 1 0 0 1 1 1v2M3 19l3-8h16l-3 8z" /></svg
-        >Mở tệp
+        >{{ en ? 'Open file' : 'Mở tệp' }}
       </button>
-      <button class="expand" :aria-label="expanded ? 'Thu nhỏ' : 'Mở rộng'" @click="expanded = !expanded">
+      <button
+        class="expand"
+        :aria-label="expanded ? (en ? 'Collapse' : 'Thu nhỏ') : en ? 'Expand' : 'Mở rộng'"
+        @click="expanded = !expanded"
+      >
         <svg viewBox="0 0 24 24" aria-hidden="true">
           <path :d="expanded ? 'M9 3v6H3m12-6v6h6M9 21v-6H3m12 6v-6h6' : 'M3 9V3h6m6 0h6v6M3 15v6h6m6 0h6v-6'" />
         </svg>

@@ -1,45 +1,89 @@
 # Hướng dẫn BM Office
 
-Cài một lần gói `bm-office`, sau đó import module cho định dạng cần dùng.
+Cài một gói `bm-office` và chọn đường dẫn import theo nhu cầu.
 
-[Mở trình soạn thảo Playground →](./playground)
+| Bạn muốn                                                    | Import                                                        |
+| ----------------------------------------------------------- | ------------------------------------------------------------- |
+| [Nhúng giao diện chỉnh sửa](#editor)                        | `bm-office/editor`                                            |
+| [Chuyển đổi RTF và DOCX](#rtf)                              | `bm-office/word/rtf`                                          |
+| [Chỉ đọc chữ, dòng dữ liệu hoặc slide](#extensions)         | `bm-office` + extensions                                      |
+| [Word](#word) · [Excel](#excel) · [PowerPoint](#powerpoint) | `bm-office/word` · `bm-office/excel` · `bm-office/powerpoint` |
+
+[Thử trong Playground →](./playground) · [Cài bằng AI với SKILL.md →](./skill)
 
 Trong Playground, bạn có thể chỉnh sửa tệp mẫu hoặc mở tệp từ máy. Khi mở RTF, nhấn **Ctrl+S** để tải xuống bản đã sửa dưới dạng `.rtf`. Tệp gốc trên máy vẫn giữ nguyên.
 
 ## Cài đặt
 
-```sh
+::: code-group
+
+```sh [pnpm]
 pnpm add bm-office
 ```
 
-Hàm `open` nhận `Blob` (bao gồm `File` của trình duyệt), `ArrayBuffer` hoặc `Uint8Array`. Các ví dụ bên dưới dùng biến `file` lấy từ ô chọn tệp.
-
-## Nhúng trình soạn thảo
-
-Cài `pnpm add react react-dom` khi dùng giao diện. Khởi tạo sau khi phần tử chứa đã xuất hiện trên trình duyệt. Đặt chiều cao cho phần tử này, ví dụ `height: 80vh`.
-
-```ts
-const { mount } = await import('bm-office/editor')
-const editor = mount(document.getElementById('office')!, {
-  src: file,
-  name: file.name,
-  editable: true,
-  locale: 'vi-VN',
-})
-// Gọi editor.destroy() khi đóng trình soạn thảo.
+```sh [npm]
+npm install bm-office
 ```
 
-Dùng **Ctrl+S** để tải bản đã chỉnh sửa. Với React, bạn cũng có thể import `DocViewer` từ cùng module. Editor có worker riêng nên chỉ nên tải khi người dùng mở màn hình chỉnh sửa.
+```sh [yarn]
+yarn add bm-office
+```
+
+:::
+
+Hàm `open` nhận `Blob` (bao gồm `File` của trình duyệt), `ArrayBuffer` hoặc `Uint8Array`. Các ví dụ bên dưới dùng biến `file` lấy từ ô chọn tệp.
+
+## Nhúng trình soạn thảo {#editor}
+
+Giao diện cần `react` và `react-dom` phiên bản 18 trở lên, kể cả khi nhúng trong Vue. Nếu chưa có, chạy `pnpm add react react-dom`. Trong ứng dụng SSR, chỉ khởi tạo trên trình duyệt.
+
+```html
+<input id="pick" type="file" accept=".docx,.rtf,.xlsx,.pptx" />
+<div id="office" style="height: 75vh"></div>
+```
+
+```ts
+import type { MountedViewer } from 'bm-office/editor'
+
+const input = document.querySelector<HTMLInputElement>('#pick')!
+const host = document.getElementById('office')!
+let viewer: MountedViewer | undefined
+let dirty = false
+
+input.onchange = async () => {
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file || (dirty && !confirm('Bỏ thay đổi chưa lưu?'))) return
+  input.disabled = true
+  try {
+    const { mount } = await import('bm-office/editor')
+    viewer?.destroy()
+    dirty = false
+    viewer = mount(host, {
+      src: file,
+      name: file.name,
+      editable: true,
+      locale: 'vi-VN',
+      onDirtyChange: (value) => {
+        dirty = value
+      },
+    })
+  } finally {
+    input.disabled = false
+  }
+}
+```
+
+Nhấn **Ctrl+S** để tải bản sao. Khi rời màn hình, gọi `viewer?.destroy()`. Với React, dùng `DocViewer` từ cùng module. Để tự lưu, truyền `onSave: async (file, name) => { ... }` cho `mount`. Đợi máy chủ phản hồi và báo lỗi bằng `throw` nếu lưu thất bại.
 
 ### Điều khiển Word từ ứng dụng
 
-Sau khi tài liệu đã tải, dùng `controller` của `mount()` hoặc truyền `createViewerController()` vào `DocViewer`.
+Khi Word đã mở xong, dùng `viewer.controller` từ ví dụ trên. Trong ví dụ này, `imageBlob` và `otherImageBlob` là hai ảnh do người dùng chọn.
 
 ```ts
-const editor = viewer.controller
+const editor = viewer!.controller
 const unsubscribe = editor.onChange(() => {
-  // Chỉ báo thay đổi. Đọc nội dung khi người dùng cần lưu.
-  markAsEdited()
+  dirty = true
 })
 editor.replaceText('<#NAME;>', 'Nguyễn An')
 editor.insertText('Nội dung tại con trỏ')
@@ -48,7 +92,8 @@ const selected = editor.getImages().find((image) => image.selected)
 if (selected) await editor.replaceImage(selected.id, otherImageBlob)
 const text = editor.getText()
 const raw = await editor.getRTF()
-await editor.setRTF(raw)
+// Chỉ gọi khi cần thay toàn bộ tài liệu
+// await editor.setRTF(raw)
 unsubscribe()
 ```
 
@@ -151,7 +196,7 @@ const doc = await create({ language: 'vi-VN' })
 
 Bạn cũng có thể tải bản tin DOCX, bảng chi phí XLSX hoặc kế hoạch PPTX từ [Playground](./playground).
 
-## Word · DOCX
+## Word · DOCX {#word}
 
 Đọc nội dung thành các khối văn bản và bảng, sau đó dàn trang để xem trước.
 
@@ -193,7 +238,7 @@ const saved = await saveDocx(doc)
 
 Có thể dùng `await import('bm-office/word/comments')` khi người dùng chọn chế độ duyệt tài liệu. Nếu tệp đã mở ở chế độ mặc định, hãy mở lại từ tệp gốc bằng module này.
 
-## Excel · XLSX
+## Excel · XLSX {#excel}
 
 Chỉ số trang tính, hàng và cột bắt đầu từ 0. Ví dụ này đọc ô A1 trên trang tính đầu tiên.
 
@@ -213,7 +258,7 @@ if (workbook.sheets.length) {
 
 Khi nhận dữ liệu người dùng nhập, gọi `await editor.setCells(0, inputs, { validate: true })`. Nếu một ô vi phạm giới hạn công thức hoặc quy tắc danh sách bắt buộc, cả lần ghi bị từ chối. Có thể dùng `await editor.refused(0, inputs, { validate: true })` để lấy vị trí và thông báo trước khi ghi. Mặc định không bật kiểm tra này khi nhập dữ liệu hàng loạt.
 
-## PowerPoint · PPTX
+## PowerPoint · PPTX {#powerpoint}
 
 Đọc số trang chiếu và chỉ lấy nội dung trang đầu tiên khi có dữ liệu.
 

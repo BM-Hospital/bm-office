@@ -1,0 +1,32 @@
+:root {
+  --vp-c-brand-1: #5045d7;
+  --vp-c-brand-2: #574ae6;
+  --vp-c-brand-3: #4f46e5;
+  --vp-sidebar-width: 264px;
+}
+.dark {
+  --vp-c-brand-1: #b3adff;
+  --vp-c-brand-2: #9c95ff;
+}
+.VPNavBarMenuLink[href*='/releases/tag/'] {
+  color: var(--vp-c-brand-1);
+  font-family: var(--vp-font-family-mono);
+}
+.vp-doc h1 {
+  letter-spacing: -0.035em;
+}
+.vp-doc h2 {
+  margin-top: 44px;
+}
+.vp-doc table {
+  font-size: 14px;
+}
+.vp-doc :is(td, th) {
+  padding: 10px 14px;
+}
+.vp-doc div[class*='language-'] {
+  border: 1px solid var(--vp-c-divider);
+}
+.VPDoc .content-container {
+  max-width: 760px !important;
+}

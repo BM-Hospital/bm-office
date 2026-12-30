@@ -1,12 +1,17 @@
 <script setup lang="ts">
-import { withBase } from 'vitepress'
+import { withBase, useData } from 'vitepress'
+import { version } from '../../../package.json'
+const { lang } = useData()
+const en = lang.value === 'en-US'
+const link = (path: string) => withBase((en ? '/en/' : '/') + path + '.html')
+const t = (vi: string, english: string) => (en ? english : vi)
 
 const rows = [
-  ['Cây giống', '24', '15.000', '360.000'],
-  ['Đất trồng', '8', '45.000', '360.000'],
-  ['Bình tưới', '3', '85.000', '255.000'],
-  ['Găng tay', '12', '12.500', '150.000'],
-  ['Bảng tên', '6', '18.000', '108.000'],
+  [t('Cây giống', 'Seedlings'), '24', '15.000', '360.000'],
+  [t('Đất trồng', 'Soil'), '8', '45.000', '360.000'],
+  [t('Bình tưới', 'Watering cans'), '3', '85.000', '255.000'],
+  [t('Găng tay', 'Gloves'), '12', '12.500', '150.000'],
+  [t('Bảng tên', 'Plant labels'), '6', '18.000', '108.000'],
 ]
 const modules = [
   {
@@ -14,21 +19,30 @@ const modules = [
     type: 'DOCX · RTF',
     color: '#3265dc',
     path: 'M5 6h14M5 10h14M5 14h14M5 18h9',
-    body: 'Soạn văn bản, đọc bình luận và chuyển tệp RTF sang DOCX.',
+    body: t(
+      'Soạn văn bản, đọc bình luận và chuyển tệp RTF sang DOCX.',
+      'Edit text, read comments and convert between RTF and DOCX.',
+    ),
   },
   {
     title: 'Excel',
     type: 'XLSX',
     color: '#118261',
     path: 'M4 5h16v14H4zM4 10h16M4 14.5h16M10 5v14',
-    body: 'Cập nhật dữ liệu, kiểm tra giá trị nhập và tính lại công thức.',
+    body: t(
+      'Cập nhật dữ liệu, kiểm tra giá trị nhập và tính lại công thức.',
+      'Update cells, validate input and recalculate formulas.',
+    ),
   },
   {
     title: 'PowerPoint',
     type: 'PPTX',
     color: '#cf5728',
     path: 'M4 5h16v12H4zM12 17v3M8 20h8M8 13v-2M12 13V8M16 13v-3',
-    body: 'Đọc nội dung, chỉnh sửa văn bản và xem từng trang chiếu.',
+    body: t(
+      'Đọc nội dung, chỉnh sửa văn bản và xem từng trang chiếu.',
+      'Read slide content, edit text and preview presentations.',
+    ),
   },
 ]
 </script>
@@ -37,22 +51,35 @@ const modules = [
   <main class="office">
     <section class="intro">
       <div class="copy">
-        <p class="label"><span></span> BM Office cho TypeScript</p>
-        <h1>Soạn thảo Office<br /><em>ngay trên web.</em></h1>
+        <div class="label">
+          <a href="https://www.npmjs.com/package/bm-office">bm-office · v{{ version }}</a> TypeScript · MIT
+        </div>
+        <h1>
+          {{ t('Soạn thảo Office', 'Office editing') }}<br /><em>{{ t('ngay trên web.', 'in the browser.') }}</em>
+        </h1>
         <p class="lead">
-          Mở, chỉnh sửa và lưu tài liệu Word, Excel và PowerPoint trực tiếp trong trình duyệt. Tệp của bạn ở lại trên
-          máy.
+          {{
+            t(
+              'Nhúng trình soạn thảo Word, Excel và PowerPoint vào ứng dụng của bạn. Hoặc chỉ tải API để đọc dữ liệu và chuyển đổi RTF.',
+              'Embed Word, Excel and PowerPoint in your app, or import just the APIs you need to read data and convert RTF files.',
+            )
+          }}
         </p>
         <div class="actions">
-          <a class="primary" :href="withBase('/playground.html')">Mở Playground <span aria-hidden="true">→</span></a>
-          <a :href="withBase('/guide.html')">Đọc hướng dẫn</a>
+          <a class="primary" :href="link('playground')"
+            >{{ t('Mở Playground', 'Try Playground') }} <span aria-hidden="true">→</span></a
+          >
+          <a :href="link('guide')">{{ t('Đọc hướng dẫn', 'Read the guide') }}</a>
         </div>
+        <a class="ai" :href="link('skill')"
+          ><code>SKILL.md</code> {{ t('Sao chép hướng dẫn cho AI', 'Copy setup instructions for AI') }} →</a
+        >
       </div>
       <div class="art" aria-hidden="true">
         <div class="sheet">
           <div class="top">
             <span class="lights"><i></i><i></i><i></i></span>
-            <span class="book">X</span>Chi phí làm vườn.xlsx
+            <span class="book">X</span>{{ t('Chi phí làm vườn.xlsx', 'Garden budget.xlsx') }}
           </div>
           <div class="formula"><span>D7</span><i>ƒx</i>=SUM(D2:D6)</div>
           <table>
@@ -68,21 +95,21 @@ const modules = [
             <tbody>
               <tr>
                 <th>1</th>
-                <td>Hạng mục</td>
-                <td>SL</td>
-                <td>Đơn giá</td>
-                <td>Thành tiền</td>
+                <td>{{ t('Hạng mục', 'Item') }}</td>
+                <td>{{ t('SL', 'Qty') }}</td>
+                <td>{{ t('Đơn giá', 'Price') }}</td>
+                <td>{{ t('Thành tiền', 'Amount') }}</td>
               </tr>
               <tr v-for="(row, i) in rows" :key="i">
                 <th>{{ i + 2 }}</th>
-                <td v-for="(value, j) in row" :key="j">{{ value }}</td>
+                <td v-for="(value, j) in row" :key="j">{{ en ? value.replaceAll('.', ',') : value }}</td>
               </tr>
               <tr>
                 <th>7</th>
-                <td>Tổng cộng</td>
+                <td>{{ t('Tổng cộng', 'Total') }}</td>
                 <td></td>
                 <td></td>
-                <td class="selected">1.233.000</td>
+                <td class="selected">{{ en ? '1,233,000' : '1.233.000' }}</td>
               </tr>
               <tr>
                 <th>8</th>
@@ -93,11 +120,11 @@ const modules = [
               </tr>
             </tbody>
           </table>
-          <div class="tabs">＋ <span>Chi phí</span> Kế hoạch</div>
+          <div class="tabs">＋ <span>{{ t('Chi phí', 'Budget') }}</span> {{ t('Kế hoạch', 'Plan') }}</div>
         </div>
       </div>
     </section>
-    <section class="modules" aria-label="Định dạng hỗ trợ">
+    <section class="modules" :aria-label="t('Định dạng hỗ trợ', 'Supported formats')">
       <article v-for="item in modules" :key="item.title" :style="{ '--tone': item.color }">
         <div class="heading">
           <svg
@@ -115,6 +142,7 @@ const modules = [
           <small>{{ item.type }}</small>
         </div>
         <p>{{ item.body }}</p>
+        <a class="api" :href="link('guide') + '#' + item.title.toLowerCase()">{{ t('Xem ví dụ', 'View example') }} →</a>
       </article>
     </section>
   </main>
@@ -150,7 +178,7 @@ const modules = [
   grid-template-columns: 1fr 1.07fr;
   align-items: center;
   gap: 5%;
-  padding: clamp(65px, 8vw, 110px) 0;
+  padding: clamp(50px, 6vw, 84px) 0;
 }
 .label,
 .actions,
@@ -168,6 +196,31 @@ const modules = [
   font-size: 14px;
   font-weight: 650;
   gap: 10px;
+}
+.label a,
+.ai code {
+  padding: 4px 10px;
+  background: var(--vp-c-brand-soft);
+  border-radius: 7px;
+  color: var(--brand);
+  font-family: var(--vp-font-family-mono);
+  font-size: 13px;
+}
+.ai,
+.api {
+  display: inline-block;
+  color: var(--brand);
+  font-size: 14px;
+  font-weight: 600;
+  margin-top: 20px;
+}
+.ai code {
+  margin-right: 6px;
+}
+.ai:hover,
+.api:hover,
+.label a:hover {
+  text-decoration: underline;
 }
 .label span {
   width: 22px;
@@ -362,9 +415,24 @@ thead th:last-child {
 .modules {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
-  gap: 5%;
-  padding-top: 40px;
-  border-top: 1px solid var(--rule);
+  gap: 18px;
+}
+article {
+  padding: 24px;
+  border-radius: 18px;
+  border: 1px solid var(--rule);
+  background: linear-gradient(140deg, color-mix(in srgb, var(--tone) 5%, transparent), transparent 60%);
+  display: flex;
+  flex-direction: column;
+}
+article p {
+  flex: 1;
+}
+.api {
+  color: var(--tone);
+}
+:global(.dark .api) {
+  color: var(--brand);
 }
 .heading {
   gap: 12px;

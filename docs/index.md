@@ -1,5 +1,6 @@
 ---
 layout: page
+sidebar: false
 title: BM Office
 titleTemplate: false
 ---
